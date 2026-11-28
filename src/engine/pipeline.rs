@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::VecDeque,
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
@@ -114,7 +115,7 @@ pub enum Event {
     Video(TimedPicture),
     Audio(AudioChunk),
     Caption(u32, Cue),
-    Sidecar(Sidecar),
+    Sidecar(PathBuf, Sidecar),
     Notice(String),
     End(f64),
 }
@@ -169,8 +170,26 @@ pub(super) fn run_session(
         external_audio,
         options,
         cancel,
-        false,
+        DecodeTracks::Playback,
         load_sidecar,
+        &mut emit,
+    )
+}
+
+pub fn decode_audio(
+    source: &dyn MediaSource,
+    external_audio: Option<&dyn MediaSource>,
+    options: Options,
+    cancel: &AtomicBool,
+    mut emit: impl FnMut(Event) -> bool,
+) -> Result<()> {
+    guarded_decode(
+        source,
+        external_audio,
+        options,
+        cancel,
+        DecodeTracks::Audio,
+        false,
         &mut emit,
     )
 }
@@ -198,18 +217,33 @@ pub fn sample_preview(
         mode: DecodeMode::Software,
         ..Options::default()
     };
-    guarded_decode(source, None, options, cancel, true, false, &mut |event| {
-        match event {
-            Event::Info(info) => duration = info.duration,
-            Event::Video(picture) => {
-                frame = Some(picture);
-                return false;
+    guarded_decode(
+        source,
+        None,
+        options,
+        cancel,
+        DecodeTracks::Preview,
+        false,
+        &mut |event| {
+            match event {
+                Event::Info(info) => duration = info.duration,
+                Event::Video(picture) => {
+                    frame = Some(picture);
+                    return false;
+                }
+                _ => {}
             }
-            _ => {}
-        }
-        true
-    })?;
+            true
+        },
+    )?;
     Ok((duration, frame))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecodeTracks {
+    Playback,
+    Preview,
+    Audio,
 }
 
 fn guarded_decode(
@@ -217,7 +251,7 @@ fn guarded_decode(
     external_audio: Option<&dyn MediaSource>,
     options: Options,
     cancel: &AtomicBool,
-    video_only: bool,
+    decode_tracks: DecodeTracks,
     load_sidecar: bool,
     emit: &mut dyn FnMut(Event) -> bool,
 ) -> Result<()> {
@@ -227,7 +261,7 @@ fn guarded_decode(
             external_audio,
             options,
             cancel,
-            video_only,
+            decode_tracks,
             load_sidecar,
             emit,
         )
@@ -240,10 +274,12 @@ fn decode(
     external_audio: Option<&dyn MediaSource>,
     options: Options,
     cancel: &AtomicBool,
-    video_only: bool,
+    decode_tracks: DecodeTracks,
     load_sidecar: bool,
     emit: &mut dyn FnMut(Event) -> bool,
 ) -> Result<()> {
+    let video_only = decode_tracks == DecodeTracks::Preview;
+    let audio_only = decode_tracks == DecodeTracks::Audio;
     let preview_deadline = video_only.then(|| Instant::now() + Duration::from_secs(4));
     let ctx = source::runtime();
     let (mut demux, container_label) = source.open_described(&ctx)?;
@@ -355,10 +391,11 @@ fn decode(
         })
         .filter(|&n| n > 0.0);
     let mut video_decoder = video
+        .filter(|_| !audio_only)
         .map(|s| VideoDecoder::open(&ctx, &s.params, options.mode))
         .transpose()?;
     let backend = video_decoder.as_ref().map(VideoDecoder::backend);
-    if options.mode == DecodeMode::Vaapi && backend != Some("VA-API") {
+    if !audio_only && options.mode == DecodeMode::Vaapi && backend != Some("VA-API") {
         bail!("VA-API could not initialize for this stream");
     }
     let target = options.position.max(0.0);
@@ -398,9 +435,15 @@ fn decode(
         Err(err) => return Err(err),
     };
     let active: Vec<_> = video
+        .filter(|_| !audio_only || external.is_some())
         .into_iter()
         .chain(audio.filter(|_| audio_decoder.is_some()))
-        .chain(tracks.iter().filter(is_text).filter(|_| !video_only))
+        .chain(
+            tracks
+                .iter()
+                .filter(is_text)
+                .filter(|_| !video_only && !audio_only),
+        )
         .map(|s| s.index)
         .collect();
     demux.set_active_streams(&active);
@@ -511,7 +554,7 @@ fn decode(
     }
     if load_sidecar && let Some(path) = source.sidecar() {
         let event = match captions::load_sidecar(&path) {
-            Ok(sidecar) => Event::Sidecar(sidecar),
+            Ok(sidecar) => Event::Sidecar(path, sidecar),
             Err(err) => Event::Notice(format!("Subtitle file: {err:#}")),
         };
         if !emit(event) {
@@ -685,6 +728,7 @@ fn decode(
             }
         } else if !imported
             && !video_only
+            && !audio_only
             && let Some(s) = tracks
                 .iter()
                 .filter(is_text)

@@ -92,7 +92,7 @@ pub fn inspect(path: PathBuf, options: Options) -> Result<()> {
                         track_warning = Some(message);
                     }
                 }
-                Event::Sidecar(_) => {}
+                Event::Sidecar(..) => {}
             }
             true
         },

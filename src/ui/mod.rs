@@ -10,11 +10,18 @@ mod overlays;
 mod preferences;
 mod preview;
 mod sidebar;
+mod subtitle_editor;
+mod subtitle_generation;
+mod subtitle_optimization;
+mod subtitle_translation;
 mod video;
 
 use std::{
+    env,
     fs::File,
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
+    process::Command,
     sync::{
         Arc, Mutex,
         mpsc::{self, Receiver},
@@ -22,14 +29,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Key, Pos2,
     Rect, RichText, Sense, Vec2, pos2, vec2,
 };
+use eframe::glow::{self, HasContext as _};
 use rivplayer::{
     engine::{
-        BitmapFrame, Captions, MAX_VOLUME, Options, Picture, Player, Repeat, Track, active_cue,
+        BitmapFrame, Captions, DecodeMode, MAX_VOLUME, Options, Picture, Player, Repeat, Track,
+        active_cue,
     },
     source::{LocalFile, is_caption},
 };
@@ -42,10 +51,14 @@ use controls::{
     named_button, seekbar, timestamp, volume_slider,
 };
 use layout::Layout;
-use learning::{Command as Learn, Learning};
+use learning::{Command as Learn, CondensedPosition, Learning};
 use library::Library;
 use overlays::{Clock, Drag as OverlayDrag, TimeAction};
-use preferences::{ClickAction, MouseSettings, PlaybackSettings, SubtitleChoice};
+use preferences::{
+    ClickAction, MouseSettings, OriginalSubtitles, PlaybackSettings, SubtitleChoice,
+};
+use subtitle_optimization::State as SubtitleOptimization;
+use subtitle_translation::{Surface as TranslationSurface, Translator};
 
 const SEEK_OFFSET: f32 = 59.0;
 const VOLUME_STEP: f32 = 5.0;
@@ -53,7 +66,42 @@ const WHEEL_SETTLE: Duration = Duration::from_millis(45);
 const WHEEL_MAX_WAIT: Duration = Duration::from_millis(140);
 const LIBRARY_RETRY: Duration = Duration::from_millis(160);
 
-pub fn launch(path: Option<PathBuf>, options: Options, position_explicit: bool) -> Result<()> {
+pub fn launch(path: Option<PathBuf>, mut options: Options, position_explicit: bool) -> Result<()> {
+    let hardware_acceleration = Library::startup_hardware_acceleration().unwrap_or_else(|err| {
+        eprintln!(
+            "Unable to read the hardware acceleration setting. Using software rendering. {err:#}"
+        );
+        false
+    });
+    let software_rendering = !hardware_acceleration;
+    if software_rendering {
+        // Set the OpenGL driver environment before winit or EGL/GLX initializes.
+        let mut variables = vec![
+            ("LIBGL_ALWAYS_SOFTWARE", "true"),
+            ("GALLIUM_DRIVER", "llvmpipe"),
+            ("__GLX_VENDOR_LIBRARY_NAME", "mesa"),
+        ];
+        if let Some(mesa) = [
+            "/etc/glvnd/egl_vendor.d/50_mesa.json",
+            "/usr/share/glvnd/egl_vendor.d/50_mesa.json",
+        ]
+        .into_iter()
+        .find(|path| Path::new(path).is_file())
+        {
+            variables.push(("__EGL_VENDOR_LIBRARY_FILENAMES", mesa));
+        }
+        if variables
+            .iter()
+            .any(|(key, value)| env::var(key).as_deref() != Ok(*value))
+        {
+            let err = Command::new(env::current_exe()?)
+                .args(env::args_os().skip(1))
+                .envs(variables)
+                .exec();
+            return Err(err).context("Starting RivPlayer with software graphics");
+        }
+        options.mode = DecodeMode::Software;
+    }
     let icon = Arc::new(
         eframe::icon_data::from_png_bytes(include_bytes!("../../assets/rivplayer.png"))
             .context("Loading the RivPlayer icon")?,
@@ -92,6 +140,7 @@ pub fn launch(path: Option<PathBuf>, options: Options, position_explicit: bool) 
                 path,
                 options,
                 position_explicit,
+                software_rendering,
                 &icon,
             )?))
         }),
@@ -103,9 +152,11 @@ pub fn launch(path: Option<PathBuf>, options: Options, position_explicit: bool) 
 enum Menu {
     Settings,
     Speed,
+    Time,
     Video,
     Audio,
     Subtitles,
+    SubtitleLanguage,
 }
 
 #[derive(Clone, Copy)]
@@ -113,19 +164,23 @@ enum RowAction {
     Menu(Menu),
     Settings(dialogs::SettingsTab),
     Speed(f64),
-    ToggleAb,
-    ToggleClock,
-    Alarm,
+    ToggleLoopVideo,
+    ToggleAbControls,
+    Time(TimeAction),
     Video(u32),
     Audio(u32),
     ActiveExternalAudio,
     OpenAudio,
     RemoveExternalAudio,
-    ToggleSubtitles,
     ToggleCaptionVisibility,
+    ToggleAutoScroll,
     Captions(Captions),
     OpenCaptions,
-    ToggleSubtitlesPanel,
+    OptimizeSubtitles,
+    RestoreSubtitles,
+    GenerateSubtitles(subtitle_generation::Model),
+    CancelSubtitles,
+    ToggleCondense,
     VoiceBoost,
 }
 
@@ -179,6 +234,12 @@ struct PendingPicker {
     media_generation: Option<u64>,
 }
 
+struct CaptionRequest {
+    path: PathBuf,
+    show_on_video: bool,
+    original: Option<OriginalSubtitles>,
+}
+
 struct LibraryStartup {
     path: Option<PathBuf>,
     position: Option<f64>,
@@ -200,13 +261,20 @@ struct App {
     player: Player,
     media_controls: mpris::MediaControls,
     mpris_seeked: bool,
+    condense_preroll: bool,
     stopped: bool,
     learning: Learning,
     playback: PlaybackSettings,
     saved_playback: PlaybackSettings,
+    hardware_acceleration: bool,
+    software_rendering: bool,
     selected_caption: Captions,
-    requested_caption: Option<PathBuf>,
+    requested_caption: Option<CaptionRequest>,
+    subtitle_editor: Option<subtitle_editor::Editor>,
+    translator: Translator,
     requested_audio: Option<PathBuf>,
+    subtitle_job: Option<subtitle_generation::Job>,
+    subtitle_optimization: Option<SubtitleOptimization>,
     renderer: Arc<Mutex<video::Renderer>>,
     picture: Option<Arc<Picture>>,
     bitmap_captions: Option<BitmapOverlay>,
@@ -248,12 +316,21 @@ impl App {
         path: Option<PathBuf>,
         options: Options,
         position_explicit: bool,
+        software_rendering: bool,
         icon: &egui::IconData,
     ) -> Result<Self> {
         let gl = cc
             .gl
             .as_ref()
             .ok_or_else(|| anyhow!("OpenGL renderer unavailable"))?;
+        if software_rendering {
+            // SAFETY: eframe makes the OpenGL context current before calling the app builder.
+            let renderer = unsafe { gl.get_parameter_string(glow::RENDERER) };
+            ensure!(
+                renderer.starts_with("llvmpipe") || renderer.starts_with("softpipe"),
+                "Software rendering requested, but OpenGL selected {renderer}"
+            );
+        }
         let renderer = Arc::new(Mutex::new(video::Renderer::new(gl)?));
         let mut fonts = FontDefinitions::default();
         fonts.font_data.insert(
@@ -272,6 +349,10 @@ impl App {
         visuals.window_fill = PANEL_BACKGROUND;
         visuals.window_stroke = egui::Stroke::new(1.0, PANEL_BORDER);
         cc.egui_ctx.set_visuals(visuals);
+        cc.egui_ctx.options_mut(|options| {
+            // Allow for small pointer movement between pressing and releasing a button.
+            options.input_options.max_click_dist = 12.0;
+        });
         let title_icon = cc.egui_ctx.load_texture(
             "rivplayer-icon",
             egui::ColorImage::from_rgba_unmultiplied(
@@ -281,16 +362,20 @@ impl App {
             egui::TextureOptions::LINEAR,
         );
         let ctx = cc.egui_ctx.clone();
-        let (sidebar, mouse, playback, waiting) = match Self::load_library(&ctx) {
-            Ok((sidebar, mouse, playback)) => (sidebar, mouse, playback, false),
-            Err(err) if Library::is_busy(&err) => (
-                Sidebar::new(ctx.clone(), Library::temporary()?, None)?,
-                MouseSettings::default(),
-                PlaybackSettings::default(),
-                true,
-            ),
-            Err(err) => return Err(err),
-        };
+        let (sidebar, mouse, playback, hardware_acceleration, waiting) =
+            match Self::load_library(&ctx) {
+                Ok((sidebar, mouse, playback, hardware_acceleration)) => {
+                    (sidebar, mouse, playback, hardware_acceleration, false)
+                }
+                Err(err) if Library::is_busy(&err) => (
+                    Sidebar::new(ctx.clone(), Library::temporary()?, None)?,
+                    MouseSettings::default(),
+                    PlaybackSettings::default(),
+                    !software_rendering,
+                    true,
+                ),
+                Err(err) => return Err(err),
+            };
         let mut player = Player::new(move || ctx.request_repaint(), options.mode);
         player.restore_volume(playback.volume, playback.muted);
         player.set_rate(playback.rate);
@@ -299,13 +384,20 @@ impl App {
             player,
             media_controls: mpris::MediaControls::start(cc.egui_ctx.clone()),
             mpris_seeked: false,
+            condense_preroll: false,
             stopped: false,
             learning: Learning::default(),
             playback,
             saved_playback: playback,
+            hardware_acceleration,
+            software_rendering,
             selected_caption: Captions::Off,
             requested_caption: None,
+            subtitle_editor: None,
+            translator: Translator::default(),
             requested_audio: None,
+            subtitle_job: None,
+            subtitle_optimization: None,
             renderer,
             picture: None,
             bitmap_captions: None,
@@ -367,11 +459,19 @@ impl App {
         }
     }
 
-    fn load_library(ctx: &egui::Context) -> Result<(Sidebar, MouseSettings, PlaybackSettings)> {
+    fn load_library(
+        ctx: &egui::Context,
+    ) -> Result<(Sidebar, MouseSettings, PlaybackSettings, bool)> {
         let (db, error) = Library::open_for_startup()?;
         let mouse = db.mouse_settings()?;
         let playback = db.playback_settings()?;
-        Ok((Sidebar::new(ctx.clone(), db, error)?, mouse, playback))
+        let hardware_acceleration = db.hardware_acceleration()?;
+        Ok((
+            Sidebar::new(ctx.clone(), db, error)?,
+            mouse,
+            playback,
+            hardware_acceleration,
+        ))
     }
 
     fn poll_library(&mut self, ctx: &egui::Context) -> bool {
@@ -383,7 +483,7 @@ impl App {
             return false;
         }
         match Self::load_library(ctx) {
-            Ok((sidebar, mouse, playback)) => {
+            Ok((sidebar, mouse, playback, hardware_acceleration)) => {
                 self.sidebar = sidebar;
                 self.mouse = mouse;
                 self.player.restore_volume(playback.volume, playback.muted);
@@ -391,6 +491,7 @@ impl App {
                 self.player.set_voice_boost(playback.voice);
                 self.playback = playback;
                 self.saved_playback = playback;
+                self.hardware_acceleration = hardware_acceleration;
             }
             Err(err) if Library::is_busy(&err) => {
                 startup.retry_at = Instant::now() + LIBRARY_RETRY;
@@ -413,8 +514,7 @@ impl App {
     ) {
         if is_caption(&path) && self.player.has_source() {
             let path = path.canonicalize().unwrap_or(path);
-            self.requested_caption = Some(path.clone());
-            self.player.load_captions(&path);
+            self.load_subtitle_file(path, true, None);
             return;
         }
         self.finish_overlay_drag();
@@ -436,6 +536,10 @@ impl App {
             }));
         self.selected_caption = Captions::Off;
         self.requested_caption = None;
+        self.subtitle_optimization = None;
+        self.subtitle_editor = None;
+        self.condense_preroll = false;
+        self.translator.clear();
         self.requested_audio = None;
         self.queued = queue;
         self.stopped = false;
@@ -507,13 +611,30 @@ impl App {
         }
     }
 
+    fn load_subtitle_file(
+        &mut self,
+        path: PathBuf,
+        show_on_video: bool,
+        original: Option<OriginalSubtitles>,
+    ) {
+        self.subtitle_optimization = None;
+        self.player.load_captions(&path);
+        self.requested_caption = Some(CaptionRequest {
+            path,
+            show_on_video,
+            original,
+        });
+    }
+
     fn update_captions(&mut self) {
-        if let Some(path) = self.requested_caption.as_ref()
-            && self.player.sidecar_path() == Some(path.as_path())
+        if !self.player.captions_loading()
+            && let Some(request) = self.requested_caption.take()
+            && self.player.sidecar_path() == Some(request.path.as_path())
         {
-            self.learning.media.subtitles = SubtitleChoice::Sidecar(self.requested_caption.take());
-            self.playback.captions = true;
-            self.playback.show_cc = true;
+            self.learning.media.subtitles = SubtitleChoice::Sidecar(Some(request.path));
+            self.learning.media.original_subtitles = request.original;
+            self.translator.clear();
+            self.playback.captions = request.show_on_video;
             self.learning.cue_loop = None;
             self.sync_repeat();
             self.learning.clear_follow();
@@ -541,11 +662,243 @@ impl App {
         } else {
             Captions::Off
         };
-        if (self.playback.captions || self.sidebar.subtitles_open())
+        if (self.playback.captions || self.sidebar.subtitles_open() || self.learning.condense)
             && matches!(selected, Captions::Track(_))
         {
             self.player.read_transcript();
         }
+    }
+
+    fn subtitle_track(&self) -> Option<subtitle_generation::Track> {
+        let info = self.player.info.as_ref()?;
+        let external_audio = self.player.active_external_audio_path().map(Path::to_owned);
+        (info.current_audio.is_some() || external_audio.is_some()).then_some(
+            subtitle_generation::Track {
+                video: info.current_video,
+                audio: info.current_audio,
+                external_audio,
+            },
+        )
+    }
+
+    fn generate_subtitles(&mut self, ctx: &egui::Context, model: subtitle_generation::Model) {
+        if self.subtitle_work_pending() {
+            return;
+        }
+        let Some((path, track)) = self.path.clone().zip(self.subtitle_track()) else {
+            return;
+        };
+        self.subtitle_optimization = None;
+        self.player.notice = None;
+        match subtitle_generation::Job::start(
+            path,
+            track,
+            model,
+            self.media_generation,
+            ctx.clone(),
+        ) {
+            Ok(job) => self.subtitle_job = Some(job),
+            Err(err) => self.player.notice = Some(format!("{err:#}")),
+        }
+    }
+
+    fn subtitle_work_pending(&self) -> bool {
+        self.subtitle_job.is_some() || self.optimization_in_progress()
+    }
+
+    fn optimization_in_progress(&self) -> bool {
+        self.subtitle_optimization
+            .as_ref()
+            .is_some_and(SubtitleOptimization::in_progress)
+    }
+
+    fn optimize_subtitles(&mut self, ctx: &egui::Context) {
+        if self.subtitle_work_pending() || self.player.captions_loading() {
+            return;
+        }
+        let Some(video) = self.path.clone() else {
+            return;
+        };
+        let track = self.selected_caption;
+        let Some(original) =
+            self.learning
+                .media
+                .original_subtitles
+                .clone()
+                .or_else(|| match track {
+                    Captions::Track(id) => Some(OriginalSubtitles::Embedded(id)),
+                    Captions::Sidecar => self
+                        .player
+                        .sidecar_path()
+                        .map(|path| OriginalSubtitles::Sidecar(path.to_owned())),
+                    Captions::Off => None,
+                })
+        else {
+            return;
+        };
+        self.player.notice = None;
+        self.subtitle_optimization = Some(
+            match subtitle_optimization::Job::start(
+                video,
+                self.player.cues(track).to_vec(),
+                original,
+                ctx.clone(),
+            ) {
+                Ok(job) => SubtitleOptimization::Running(job),
+                Err(err) => {
+                    self.player.notice = Some(format!("Optimizing subtitles · {err:#}"));
+                    SubtitleOptimization::finished(ctx, "Could not optimize subtitles", None)
+                }
+            },
+        );
+        ctx.request_repaint();
+    }
+
+    fn poll_subtitle_optimization(&mut self, ctx: &egui::Context) {
+        let Some(state) = self.subtitle_optimization.take() else {
+            return;
+        };
+        self.subtitle_optimization = match state {
+            SubtitleOptimization::Running(mut job) => Some(match job.poll() {
+                None => SubtitleOptimization::Running(job),
+                Some(Ok(Some(path))) => {
+                    self.load_subtitle_file(
+                        path.clone(),
+                        self.playback.captions,
+                        Some(job.original),
+                    );
+                    SubtitleOptimization::Loading(path)
+                }
+                Some(Ok(None)) => SubtitleOptimization::finished(
+                    ctx,
+                    "Optimizing subtitles · 100% (no changes)",
+                    Some(100),
+                ),
+                Some(Err(err)) => {
+                    self.player.notice = Some(format!("Optimizing subtitles · {err:#}"));
+                    SubtitleOptimization::finished(ctx, "Could not optimize subtitles", None)
+                }
+            }),
+            SubtitleOptimization::Loading(path) if !self.player.captions_loading() => {
+                Some(if self.player.sidecar_path() == Some(path.as_path()) {
+                    SubtitleOptimization::finished(ctx, "Optimizing subtitles · 100%", Some(100))
+                } else {
+                    SubtitleOptimization::finished(ctx, "Could not load optimized subtitles", None)
+                })
+            }
+            SubtitleOptimization::Finished { until, .. } => {
+                let remaining = until.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    None
+                } else {
+                    ctx.request_repaint_after(remaining);
+                    Some(state)
+                }
+            }
+            state => Some(state),
+        };
+    }
+
+    fn restore_subtitles(&mut self, ctx: &egui::Context) {
+        match self.learning.media.original_subtitles.clone() {
+            Some(OriginalSubtitles::Sidecar(path)) => {
+                self.load_subtitle_file(path, self.playback.captions, None);
+            }
+            Some(OriginalSubtitles::Embedded(id)) => {
+                if self
+                    .player
+                    .info
+                    .as_ref()
+                    .is_some_and(|info| info.captions.iter().any(|track| track.index == id))
+                {
+                    self.learning.media.original_subtitles = None;
+                    self.learning_action(ctx, Learn::Track(Captions::Track(id)));
+                } else {
+                    self.player.notice = Some("The original subtitle track is unavailable.".into());
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn poll_subtitle_job(&mut self) {
+        let Some(job) = &mut self.subtitle_job else {
+            return;
+        };
+        let result = loop {
+            match job.updates.try_recv() {
+                Ok(subtitle_generation::Update::Progress(progress)) => job.progress = progress,
+                Ok(subtitle_generation::Update::Finished(result)) => break result,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    break Err(anyhow!("Subtitle generation stopped"));
+                }
+            }
+        };
+        let job = self.subtitle_job.take().unwrap();
+        match result {
+            Ok(Some(path))
+                if job.media_generation == self.media_generation
+                    && self.subtitle_track().as_ref() == Some(&job.track) =>
+            {
+                self.load_subtitle_file(path, true, None);
+            }
+            Ok(_) => {}
+            Err(err) => self.player.notice = Some(format!("Subtitle generation · {err:#}")),
+        }
+    }
+
+    fn paint_subtitle_progress(&self, ui: &egui::Ui, rect: Rect, controls: bool) -> bool {
+        let (label, percent) = if let Some(optimization) = &self.subtitle_optimization {
+            optimization.overlay()
+        } else {
+            let Some(job) = self
+                .subtitle_job
+                .as_ref()
+                .filter(|job| job.media_generation == self.media_generation)
+            else {
+                return false;
+            };
+            let (phase, percent) = match job.progress {
+                subtitle_generation::Progress::Audio(percent) => ("Preparing audio", percent),
+                subtitle_generation::Progress::Speech(percent) => {
+                    ("Recognizing speech", Some(percent))
+                }
+            };
+            let label = if job.cancelling() {
+                "Cancelling…".into()
+            } else {
+                percent.map_or_else(
+                    || format!("{phase}…"),
+                    |percent| format!("{phase} · {percent}%"),
+                )
+            };
+            (label, percent)
+        };
+        let bottom = caption_bottom(rect, controls);
+        let panel = Rect::from_center_size(
+            pos2(rect.center().x, bottom - 16.0),
+            vec2(264.0_f32.min(rect.width() - 24.0), 32.0),
+        );
+        let painter = ui.painter();
+        painter.rect_filled(panel, 6.0, Color32::from_black_alpha(205));
+        painter.text(
+            pos2(panel.center().x, panel.top() + 11.0),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(13.0),
+            WHITE,
+        );
+        let track = Rect::from_min_max(panel.min + vec2(10.0, 23.0), panel.max - vec2(10.0, 5.0));
+        painter.rect_filled(track, 2.0, Color32::from_white_alpha(50));
+        if let Some(percent) = percent.filter(|&percent| percent > 0) {
+            let filled = Rect::from_min_size(
+                track.min,
+                vec2(track.width() * f32::from(percent) / 100.0, track.height()),
+            );
+            painter.rect_filled(filled, 2.0, RED);
+        }
+        true
     }
 
     fn update_external_audio(&mut self) {
@@ -576,12 +929,14 @@ impl App {
                 self.fullscreen(ctx, false);
             }
             self.sidebar.open_subtitles();
+            self.learning.clear_follow();
             self.update_captions();
         }
         ctx.request_repaint();
     }
 
     fn seek_to(&mut self, time: f64) {
+        self.condense_preroll = false;
         self.wheel_seek = None;
         self.preview.cancel();
         if self
@@ -594,8 +949,42 @@ impl App {
             self.sync_repeat();
         }
         self.player.seek(time);
+        self.learning.clear_follow();
         self.mpris_seeked = true;
         self.save_history(false);
+    }
+
+    fn condense_playback(&mut self, ctx: &egui::Context) {
+        if !self.learning.condense
+            || !self.player.is_playing()
+            || self.player.is_loading()
+            || self.player.error.is_some()
+            || self.player.repeat().is_some()
+            || self.drag.is_some()
+            || self.wheel_seek.is_some()
+        {
+            return;
+        }
+        let position = self.player.position();
+        match learning::condensed_position(self.player.cues(self.selected_caption), position) {
+            Some(CondensedPosition::PlayUntil(end)) => {
+                let remaining = (end - position) / self.player.rate();
+                if remaining < 0.04 {
+                    ctx.request_repaint_after(Duration::from_secs_f64(remaining.max(0.002)));
+                }
+            }
+            Some(CondensedPosition::JumpTo(start))
+                if self.player.duration().is_none_or(|end| start < end) =>
+            {
+                self.seek_to(start);
+                self.condense_preroll = true;
+            }
+            Some(CondensedPosition::JumpTo(_) | CondensedPosition::End) => {
+                self.player.finish();
+                self.mpris_seeked = true;
+            }
+            None => {}
+        }
     }
 
     fn queue_wheel_seek(&mut self, ctx: &egui::Context, steps: f32) {
@@ -618,12 +1007,50 @@ impl App {
         }
         let position = self.player.position();
         match command {
-            Learn::Open => self.picker(ctx, Picker::Captions),
+            Learn::Translate(index, target) => {
+                let cues = self.player.cues(self.selected_caption);
+                if self.player.has_text_cues(self.selected_caption)
+                    && let Some(cue) = cues.get(index)
+                {
+                    self.translator.request(
+                        ctx,
+                        cue.text.clone(),
+                        cues,
+                        Some(index),
+                        TranslationSurface::Sidebar,
+                        target,
+                    );
+                }
+            }
+            Learn::DismissTranslation => self.translator.clear(),
+            Learn::Edit(index) => {
+                if !self.subtitle_work_pending()
+                    && !self.player.captions_loading()
+                    && self.player.has_text_cues(self.selected_caption)
+                    && let Some(editor) =
+                        subtitle_editor::Editor::new(&self.player, self.selected_caption, index)
+                {
+                    self.subtitle_editor = Some(editor);
+                    if self.player.is_playing() {
+                        self.player.play_pause();
+                    }
+                }
+            }
             Learn::Visible => {
                 self.playback.captions = !self.playback.captions;
-                self.playback.show_cc |= self.playback.captions;
             }
             Learn::Track(track) => {
+                self.translator.clear();
+                if self.selected_caption != track {
+                    self.learning.media.original_subtitles = None;
+                    if self
+                        .subtitle_optimization
+                        .take()
+                        .is_some_and(|state| state.in_progress())
+                    {
+                        self.requested_caption = None;
+                    }
+                }
                 self.learning.media.subtitles = match track {
                     Captions::Track(id) => SubtitleChoice::Embedded(id),
                     Captions::Sidecar => {
@@ -863,6 +1290,7 @@ impl App {
     fn toggle_playback(&mut self) {
         self.player.play_pause();
         if self.player.is_playing() {
+            self.learning.clear_follow();
             self.stopped = false;
             self.clock.elapsed = None;
         }
@@ -1024,7 +1452,7 @@ impl App {
                 self.video_dialog = Some(dialogs::Dialog::FileInformation);
                 ui.close();
             }
-            if let Some(action) = overlays::time_menu(ui, self.playback.show_clock) {
+            if let Some(action) = overlays::time_menu(ui, self.playback.time) {
                 self.time_action(ui.ctx(), action);
             }
         });
@@ -1033,8 +1461,12 @@ impl App {
     fn time_action(&mut self, ctx: &egui::Context, action: TimeAction) {
         self.menu = None;
         match action {
-            TimeAction::Visibility(show) => {
-                self.playback.show_clock = show;
+            TimeAction::ToggleClock => {
+                self.playback.time.show_clock = !self.playback.time.show_clock;
+                self.save_playback_preferences();
+            }
+            TimeAction::ToggleRemaining => {
+                self.playback.time.show_remaining = !self.playback.time.show_remaining;
                 self.save_playback_preferences();
             }
             TimeAction::Alarm => self.video_dialog = Some(dialogs::Dialog::Alarm),
@@ -1042,21 +1474,45 @@ impl App {
         ctx.request_repaint();
     }
 
-    fn show_video_dialog(&mut self, ctx: &egui::Context) {
+    fn show_subtitle_editor(&mut self, ctx: &egui::Context) {
+        let Some((editor, video)) = self.subtitle_editor.as_mut().zip(self.path.as_deref()) else {
+            return;
+        };
+        match editor.show(ctx, video, &self.player) {
+            Some(subtitle_editor::Outcome::Saved(path)) => {
+                self.subtitle_editor = None;
+                self.load_subtitle_file(
+                    path,
+                    self.playback.captions,
+                    self.learning.media.original_subtitles.clone(),
+                );
+            }
+            Some(subtitle_editor::Outcome::Close) => self.subtitle_editor = None,
+            None => {}
+        }
+    }
+
+    fn show_video_dialog(&mut self, ctx: &egui::Context, video: Rect) {
         let Some(dialog) = &mut self.video_dialog else {
             return;
         };
         let prior = self.mouse;
-        let size = self.playback.clock_size;
+        let clock_size = self.playback.time.clock_size;
+        let translation_enabled = self.playback.translation_enabled;
+        let mut hardware_acceleration = self.hardware_acceleration;
         if dialogs::show(
             dialog,
             ctx,
+            video,
             self.path.as_deref(),
             &self.player,
             self.picture.as_deref(),
             dialogs::Inputs {
                 mouse: &mut self.mouse,
-                clock_size: &mut self.playback.clock_size,
+                clock_size: &mut self.playback.time.clock_size,
+                translation_enabled: &mut self.playback.translation_enabled,
+                hardware_acceleration: &mut hardware_acceleration,
+                software_rendering: self.software_rendering,
                 clock: &mut self.clock,
             },
         ) {
@@ -1067,8 +1523,26 @@ impl App {
         {
             self.sidebar.error = Some(format!("Saving mouse settings · {err:#}"));
         }
-        if self.playback.clock_size != size {
+        if translation_enabled && !self.playback.translation_enabled {
+            self.translator.clear();
+            self.translator.stop();
+        }
+        if self.playback.time.clock_size != clock_size
+            || self.playback.translation_enabled != translation_enabled
+        {
             self.save_playback_preferences();
+        }
+        if self.hardware_acceleration != hardware_acceleration {
+            match self
+                .sidebar
+                .db
+                .save_hardware_acceleration(hardware_acceleration)
+            {
+                Ok(()) => self.hardware_acceleration = hardware_acceleration,
+                Err(err) => {
+                    self.sidebar.error = Some(format!("Saving graphics settings · {err:#}"))
+                }
+            }
         }
     }
 
@@ -1089,7 +1563,7 @@ impl App {
     }
 
     fn keyboard(&mut self, ctx: &egui::Context) {
-        if self.sidebar.editing() || self.video_dialog.is_some() {
+        if self.sidebar.editing() || self.video_dialog.is_some() || self.subtitle_editor.is_some() {
             return;
         }
         let pressed = |key| ctx.input(|i| i.key_pressed(key));
@@ -1187,6 +1661,8 @@ impl App {
         controls: bool,
         time: f64,
     ) {
+        let placement = &mut self.learning.media.caption;
+        let scale = placement.scale();
         if let Some(frame) = self.player.bitmap_at(time)
             && let Some(video_rect) = video_rect
         {
@@ -1207,30 +1683,37 @@ impl App {
             let bounds = textures
                 .iter()
                 .fold(Rect::NOTHING, |area, (r, _)| area.union(*r));
+            let position = |p: Pos2| video_rect.min + p.to_vec2() * video_rect.size();
+            let natural = Rect::from_min_max(position(bounds.min), position(bounds.max));
+            let scale = scale
+                .min(video_rect.width() / natural.width())
+                .min(video_rect.height() / natural.height());
+            let size = natural.size() * scale;
+            let left = (natural.center().x - size.x * 0.5).clamp(
+                video_rect.left(),
+                (video_rect.right() - size.x).max(video_rect.left()),
+            );
+            let top = (natural.bottom() - size.y).max(video_rect.top());
+            let default = Rect::from_min_size(pos2(left, top), size);
             let shift = if controls {
-                let bottom = video_rect.top() + bounds.bottom() * video_rect.height();
-                (bottom - rect.bottom() + SEEK_OFFSET + 35.0)
-                    .clamp(0.0, (bounds.top() * video_rect.height()).max(0.0))
+                (default.bottom() - rect.bottom() + SEEK_OFFSET + 35.0)
+                    .clamp(0.0, (default.top() - video_rect.top()).max(0.0))
             } else {
                 0.0
             };
-            let position =
-                |p: Pos2| video_rect.min + p.to_vec2() * video_rect.size() - vec2(0.0, shift);
-            let default = Rect::from_min_max(position(bounds.min), position(bounds.max));
             let placed = self.caption_drag.place(
                 ui,
                 "captions-overlay",
-                default,
+                default.translate(vec2(0.0, -shift)),
                 overlays::drag_area(video_rect),
-                &mut self.learning.media.caption_position,
+                placement,
             );
-            let offset = placed.min - default.min;
             let painter = ui.painter().with_clip_rect(video_rect);
+            let position = |p: Pos2| placed.min + (position(p) - natural.min) * scale;
             for (bounds, texture) in textures {
                 painter.image(
                     texture.id(),
-                    Rect::from_min_max(position(bounds.min), position(bounds.max))
-                        .translate(offset),
+                    Rect::from_min_max(position(bounds.min), position(bounds.max)),
                     Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
                     WHITE,
                 );
@@ -1241,24 +1724,51 @@ impl App {
         let Some(text) = self.player.caption_at(time) else {
             return;
         };
-        let size = (rect.height() * 0.048).clamp(16.0, 40.0);
+        let size = (rect.height() * 0.048).clamp(16.0, 40.0) * scale;
+        let padding = vec2(6.0, 1.0) * scale;
+        let line_spacing = 3.0 * scale;
+        let translation = self
+            .translator
+            .view(TranslationSurface::Video)
+            .filter(|translation| translation.source == text);
         let lines: Vec<_> = text
             .lines()
-            .map(|line| {
-                ui.painter().layout(
+            .map(|line| (line, size, WHITE))
+            .chain(translation.into_iter().flat_map(|translation| {
+                let color = if translation.failed() {
+                    Color32::LIGHT_RED
+                } else {
+                    Color32::from_gray(215)
+                };
+                translation
+                    .text()
+                    .lines()
+                    .map(move |line| (line, size * 0.85, color))
+            }))
+            .map(|(line, size, color)| {
+                let galley = ui.painter().layout(
                     line.to_owned(),
                     FontId::proportional(size),
-                    WHITE,
-                    rect.width() * 0.85,
-                )
+                    color,
+                    (rect.width() - 80.0).min(rect.width() * 0.85),
+                );
+                (galley, color)
             })
             .collect();
         if lines.is_empty() {
             return;
         }
-        let width = lines.iter().map(|line| line.size().x).fold(0.0, f32::max) + 12.0;
-        let height = lines.iter().map(|line| line.size().y + 3.0).sum::<f32>() - 1.0;
-        let bottom = rect.bottom() - if controls { 92.0 } else { 22.0 };
+        let width = lines
+            .iter()
+            .map(|(line, _)| line.size().x)
+            .fold(0.0, f32::max)
+            + padding.x * 2.0;
+        let height = lines
+            .iter()
+            .map(|(line, _)| line.size().y + line_spacing)
+            .sum::<f32>()
+            - padding.y;
+        let bottom = caption_bottom(rect, controls);
         let default = Rect::from_min_size(
             pos2(rect.center().x - width * 0.5, bottom - height),
             vec2(width, height),
@@ -1268,22 +1778,64 @@ impl App {
             "captions-overlay",
             default,
             overlays::drag_area(rect),
-            &mut self.learning.media.caption_position,
+            placement,
         );
-        let mut y = placed.top() + 1.0;
+        let mut y = placed.top() + padding.y;
         let p = ui.painter();
-        for layout in lines {
+        for (layout, color) in lines {
             let place = Rect::from_min_size(
                 pos2(placed.center().x - layout.size().x * 0.5, y),
                 layout.size(),
             );
             p.rect_filled(
-                place.expand2(vec2(6.0, 1.0)),
-                2.0,
+                place.expand2(padding),
+                2.0 * scale,
                 Color32::from_black_alpha(205),
             );
-            p.galley(place.min, layout, WHITE);
-            y = place.bottom() + 3.0;
+            p.galley(place.min, layout, color);
+            y = place.bottom() + line_spacing;
+        }
+        if !self.playback.translation_enabled {
+            return;
+        }
+        let icon_x = if placed.right() + 26.0 <= rect.right() - 4.0 {
+            placed.right() + 3.0
+        } else {
+            (placed.left() - 26.0).max(rect.left() + 4.0)
+        };
+        let icon = Rect::from_min_size(pos2(icon_x, placed.top()), vec2(23.0, 23.0));
+        p.rect_filled(icon, 4.0, Color32::from_black_alpha(205));
+        let label = "Translate subtitle";
+        let response = ui.interact(
+            icon,
+            ui.scope_id().with("translate-video-subtitle"),
+            Sense::click(),
+        );
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+        controls::draw_scaled(
+            p,
+            icon.center(),
+            Icon::Translate,
+            if response.hovered() {
+                WHITE
+            } else {
+                Color32::from_gray(190)
+            },
+            0.74,
+        );
+        if let Some(target) = subtitle_translation::choose(response, &text) {
+            if self.player.is_playing() {
+                self.toggle_playback();
+            }
+            let cues = self.player.cues(self.selected_caption);
+            self.translator.request(
+                ui.ctx(),
+                text,
+                cues,
+                active_cue(cues, time),
+                TranslationSurface::Video,
+                target,
+            );
         }
     }
 
@@ -1371,6 +1923,16 @@ impl App {
         let right = rect.right() - 12.0;
         let y = rect.bottom() - 25.0;
         let step = (rect.width() / 7.2).clamp(35.0, 53.0);
+        let btn = |x| Rect::from_center_size(pos2(x, y), vec2(step, 42.0));
+        let alarm = self
+            .clock
+            .alarm_countdown()
+            .map(|remaining| format!("Alarm in {remaining}"))
+            .or_else(|| {
+                matches!(self.video_dialog, Some(dialogs::Dialog::Alarm)).then(|| "Alarm".into())
+            });
+        let caption_slot = if alarm.is_some() { 3.5 } else { 2.5 };
+        let captions = btn(right - step * caption_slot);
         let p = ui.painter();
         gradient(
             p,
@@ -1388,7 +1950,6 @@ impl App {
             .as_ref()
             .map_or(position, |seek| seek.target);
         let (seek, seek_hover) = seekbar(ui, track, display_position, duration, &mut self.drag);
-        self.learning.markers(ui, track, duration);
         if let Some(seek) = seek {
             self.drag = None;
             self.seek_to(seek);
@@ -1396,6 +1957,7 @@ impl App {
             self.wheel_seek = None;
         }
         if self.playback.show_ab {
+            self.learning.markers(ui, track, duration);
             for (index, (label, hint, selected, enabled, action)) in [
                 (
                     "A",
@@ -1437,7 +1999,6 @@ impl App {
             }
         }
 
-        let btn = |x| Rect::from_center_size(pos2(x, y), vec2(step, 42.0));
         let (icon, label) = if self.player.ended() {
             (Icon::Replay, "Replay")
         } else if self.player.is_playing() {
@@ -1517,15 +2078,7 @@ impl App {
         } else {
             left + step * 2.0 + 4.0
         };
-        let alarm = self
-            .clock
-            .alarm_countdown()
-            .map(|remaining| format!("Alarm in {remaining}"))
-            .or_else(|| {
-                matches!(self.video_dialog, Some(dialogs::Dialog::Alarm)).then(|| "Alarm".into())
-            });
-        let caption_slot = if alarm.is_some() { 3.5 } else { 2.5 };
-        let right_buttons = 2 + u8::from(alarm.is_some()) + u8::from(self.playback.show_cc);
+        let right_buttons = 3 + u8::from(alarm.is_some());
         let time_end = right - step * f32::from(right_buttons) - 3.0;
         if time_x < time_end {
             let current = timestamp(self.drag.unwrap_or(display_position));
@@ -1543,16 +2096,7 @@ impl App {
             }
         }
 
-        if self.playback.show_cc {
-            let captions = btn(right - step * caption_slot);
-            if button(ui, captions, "Subtitles (CC)", Icon::Captions).clicked() {
-                self.menu = (self.menu != Some(Menu::Subtitles)).then_some(Menu::Subtitles);
-            }
-            if self.player.captions != Captions::Off {
-                let center = captions.center() + vec2(0.0, 12.0);
-                p.rect_filled(Rect::from_center_size(center, vec2(22.0, 2.0)), 1.0, RED);
-            }
-        }
+        self.caption_button(ui, captions);
         if let Some(label) = alarm {
             let alarm = btn(right - step * 2.5);
             if named_button(ui, alarm, "alarm", &label, Icon::Alarm).clicked() {
@@ -1563,7 +2107,7 @@ impl App {
         if button(ui, settings, "Settings", Icon::Settings).clicked() {
             self.menu = self
                 .menu
-                .is_none_or(|menu| menu == Menu::Subtitles)
+                .is_none_or(|menu| matches!(menu, Menu::Subtitles | Menu::SubtitleLanguage))
                 .then_some(Menu::Settings);
         }
         let full = if self.fullscreen {
@@ -1623,7 +2167,22 @@ impl App {
         }
     }
 
+    fn caption_button(&mut self, ui: &egui::Ui, rect: Rect) {
+        if button(ui, rect, "Subtitles (CC)", Icon::Captions).clicked() {
+            self.menu = (!matches!(self.menu, Some(Menu::Subtitles | Menu::SubtitleLanguage)))
+                .then_some(Menu::Subtitles);
+        }
+        if self.player.captions != Captions::Off {
+            let center = rect.center() + vec2(0.0, 12.0);
+            ui.painter()
+                .rect_filled(Rect::from_center_size(center, vec2(22.0, 2.0)), 1.0, RED);
+        }
+    }
+
     fn settings(&mut self, ctx: &egui::Context, player_rect: Rect, menu: Menu) {
+        if menu == Menu::Subtitles && matches!(self.selected_caption, Captions::Track(_)) {
+            self.player.read_transcript();
+        }
         let info = self.player.info.as_deref();
         let current_video = info.and_then(|i| i.current_video);
         let current_audio = info.and_then(|i| i.current_audio);
@@ -1657,13 +2216,17 @@ impl App {
                 let mut rows = vec![
                     Row::page("Playback speed", normal(self.player.rate()), Menu::Speed),
                     Row::toggle(
-                        "Subtitles",
-                        self.playback.show_cc,
-                        RowAction::ToggleSubtitles,
+                        "Loop video",
+                        self.playback.loop_video,
+                        RowAction::ToggleLoopVideo,
                     ),
-                    Row::toggle("A–B", self.playback.show_ab, RowAction::ToggleAb),
-                    Row::toggle("Time", self.playback.show_clock, RowAction::ToggleClock),
-                    Row::choice("Alarm".into(), false, RowAction::Alarm),
+                    Row::toggle(
+                        "A–B controls",
+                        self.playback.show_ab,
+                        RowAction::ToggleAbControls,
+                    ),
+                    Row::page("Time", String::new(), Menu::Time),
+                    Row::choice("Alarm".into(), false, RowAction::Time(TimeAction::Alarm)),
                 ];
                 if video_tracks.len() > 1 {
                     let current = video_tracks
@@ -1694,6 +2257,21 @@ impl App {
                     .into_iter()
                     .map(|s| Row::choice(normal(s), s == self.player.rate(), RowAction::Speed(s)))
                     .collect(),
+            ),
+            Menu::Time => (
+                "Time",
+                vec![
+                    Row::toggle(
+                        "Show clock",
+                        self.playback.time.show_clock,
+                        RowAction::Time(TimeAction::ToggleClock),
+                    ),
+                    Row::toggle(
+                        "Time remaining",
+                        self.playback.time.show_remaining,
+                        RowAction::Time(TimeAction::ToggleRemaining),
+                    ),
+                ],
             ),
             Menu::Video => (
                 "Video track",
@@ -1754,17 +2332,21 @@ impl App {
                 ("Audio", rows)
             }
             Menu::Subtitles => {
-                let panel_label = if self.sidebar.subtitles_open() {
-                    "Hide subtitle panel"
-                } else {
-                    "Show subtitle panel"
-                };
                 let mut rows = vec![
-                    Row::choice(panel_label.into(), false, RowAction::ToggleSubtitlesPanel),
+                    Row::toggle(
+                        "Condense",
+                        self.learning.condense,
+                        RowAction::ToggleCondense,
+                    ),
                     Row::toggle(
                         "Show on video",
                         self.playback.captions,
                         RowAction::ToggleCaptionVisibility,
+                    ),
+                    Row::toggle(
+                        "Auto-scroll",
+                        self.playback.follow,
+                        RowAction::ToggleAutoScroll,
                     ),
                 ];
                 for track in text_tracks {
@@ -1787,12 +2369,61 @@ impl App {
                     false,
                     RowAction::OpenCaptions,
                 ));
-                rows.push(Row::choice(
-                    "Turn subtitles off".into(),
-                    false,
-                    RowAction::ToggleSubtitles,
-                ));
+                if !self.subtitle_work_pending()
+                    && !self.player.captions_loading()
+                    && self.player.has_text_cues(self.selected_caption)
+                    && !self.player.cues(self.selected_caption).is_empty()
+                {
+                    rows.push(Row::choice(
+                        "Optimize Subtitles".into(),
+                        false,
+                        RowAction::OptimizeSubtitles,
+                    ));
+                }
+                if self.learning.media.original_subtitles.is_some()
+                    && !self.player.captions_loading()
+                    && !self.optimization_in_progress()
+                {
+                    rows.push(Row::choice(
+                        "Restore Original Subtitles".into(),
+                        false,
+                        RowAction::RestoreSubtitles,
+                    ));
+                }
+                if let Some(job) = &self.subtitle_job {
+                    if !job.cancelling() {
+                        rows.push(Row::choice(
+                            "Cancel subtitle generation".into(),
+                            false,
+                            RowAction::CancelSubtitles,
+                        ));
+                    }
+                } else if !self.subtitle_work_pending() && self.subtitle_track().is_some() {
+                    rows.push(Row::page(
+                        "Generate subtitles…",
+                        String::new(),
+                        Menu::SubtitleLanguage,
+                    ));
+                }
                 ("Subtitles", rows)
+            }
+            Menu::SubtitleLanguage => {
+                let mut rows = Vec::new();
+                for (language, model) in [
+                    ("Russian", subtitle_generation::Model::GigaAm),
+                    ("English", subtitle_generation::Model::ParakeetEnglish),
+                    (
+                        "European Languages",
+                        subtitle_generation::Model::ParakeetUltra,
+                    ),
+                ] {
+                    rows.push(Row::choice(
+                        language.into(),
+                        false,
+                        RowAction::GenerateSubtitles(model),
+                    ));
+                }
+                ("Subtitle language", rows)
             }
         };
 
@@ -1833,7 +2464,11 @@ impl App {
                         );
                         title_x = x + 19.0;
                         if resp.clicked() {
-                            action = Some(RowAction::Menu(Menu::Settings));
+                            action = Some(RowAction::Menu(if menu == Menu::SubtitleLanguage {
+                                Menu::Subtitles
+                            } else {
+                                Menu::Settings
+                            }));
                         }
                     }
                     p.text(
@@ -1878,12 +2513,12 @@ impl App {
                                 let y = r.center().y;
                                 let submenu = matches!(
                                     row.action,
-                                    RowAction::Menu(_) | RowAction::Settings(_) | RowAction::Alarm
+                                    RowAction::Menu(_)
+                                        | RowAction::Settings(_)
+                                        | RowAction::Time(TimeAction::Alarm)
                                 );
-                                let subtitle_panel =
-                                    matches!(row.action, RowAction::ToggleSubtitlesPanel);
                                 let x = r.left()
-                                    + if submenu || subtitle_panel || !row.value.is_empty() {
+                                    + if submenu || !row.value.is_empty() {
                                         14.0
                                     } else {
                                         38.0
@@ -1909,12 +2544,7 @@ impl App {
                                     FontId::proportional(13.0),
                                     Color32::from_gray(205),
                                 );
-                                let right = r.right()
-                                    - if submenu || subtitle_panel {
-                                        30.0
-                                    } else {
-                                        14.0
-                                    };
+                                let right = r.right() - if submenu { 30.0 } else { 14.0 };
                                 label.wrap.max_width = (right - x).max(1.0);
                                 label.wrap.max_rows = 1;
                                 value.wrap.max_rows = 1;
@@ -1928,7 +2558,9 @@ impl App {
                                     WHITE,
                                 );
                                 let clicked = resp.clicked();
-                                if label.elided || value.elided {
+                                if matches!(row.action, RowAction::ToggleCondense) {
+                                    resp.on_hover_text("Skip long gaps between subtitles");
+                                } else if label.elided || value.elided {
                                     resp.on_hover_text(if label.elided {
                                         label.text()
                                     } else {
@@ -1937,13 +2569,6 @@ impl App {
                                 }
                                 if submenu {
                                     draw(p, pos2(r.right() - 16.0, y), Icon::Arrow, WHITE);
-                                } else if subtitle_panel {
-                                    let icon = if self.sidebar.subtitles_open() {
-                                        Icon::PanelClose
-                                    } else {
-                                        Icon::PanelOpen
-                                    };
-                                    draw(p, pos2(r.right() - 16.0, y), icon, WHITE);
                                 }
                                 if clicked {
                                     action = Some(row.action);
@@ -1960,14 +2585,20 @@ impl App {
                     self.video_dialog = Some(dialogs::Dialog::Settings(tab))
                 }
                 RowAction::Speed(rate) if rate != self.player.rate() => self.player.set_rate(rate),
-                RowAction::ToggleAb => {
+                RowAction::ToggleLoopVideo => {
+                    self.playback.loop_video = !self.playback.loop_video;
+                    self.save_playback_preferences();
+                }
+                RowAction::ToggleAbControls => {
                     self.playback.show_ab = !self.playback.show_ab;
                     self.save_playback_preferences();
                 }
-                RowAction::ToggleClock => {
-                    self.time_action(ctx, TimeAction::Visibility(!self.playback.show_clock))
+                RowAction::Time(action) => {
+                    self.time_action(ctx, action);
+                    if menu == Menu::Time {
+                        self.menu = Some(Menu::Time);
+                    }
                 }
-                RowAction::Alarm => self.time_action(ctx, TimeAction::Alarm),
                 RowAction::Video(id) => {
                     self.learning.media.video = Some(id);
                     self.save_media_preferences();
@@ -1991,24 +2622,42 @@ impl App {
                     self.player.select_external_audio(None);
                     self.save_media_preferences();
                 }
-                RowAction::ToggleSubtitles => {
-                    self.playback.show_cc = !self.playback.show_cc;
-                    self.playback.captions = self.playback.show_cc;
-                    self.update_captions();
-                    self.save_playback_preferences();
-                }
                 RowAction::ToggleCaptionVisibility => self.learning_action(ctx, Learn::Visible),
+                RowAction::ToggleAutoScroll => {
+                    self.playback.follow = !self.playback.follow;
+                    if self.playback.follow {
+                        self.learning.clear_follow();
+                    }
+                    self.save_playback_preferences();
+                    ctx.request_repaint();
+                }
+                RowAction::ToggleCondense => {
+                    self.learning.condense = !self.learning.condense;
+                    self.update_captions();
+                    ctx.request_repaint();
+                }
                 RowAction::Captions(caption) => {
                     self.playback.captions = true;
                     self.learning_action(ctx, Learn::Track(caption));
                 }
                 RowAction::OpenCaptions => self.picker(ctx, Picker::Captions),
-                RowAction::ToggleSubtitlesPanel => self.toggle_transcript(ctx),
+                RowAction::OptimizeSubtitles => self.optimize_subtitles(ctx),
+                RowAction::RestoreSubtitles => self.restore_subtitles(ctx),
+                RowAction::GenerateSubtitles(model) => self.generate_subtitles(ctx, model),
+                RowAction::CancelSubtitles => {
+                    if let Some(job) = &self.subtitle_job {
+                        job.cancel();
+                    }
+                }
                 RowAction::VoiceBoost => self.player.set_voice_boost(!self.player.voice_boost()),
                 _ => {}
             }
         }
     }
+}
+
+fn caption_bottom(rect: Rect, controls: bool) -> f32 {
+    rect.bottom() - if controls { 92.0 } else { 22.0 }
 }
 
 fn bitmap_textures(ui: &egui::Ui, frame: &BitmapFrame) -> Vec<(Rect, egui::TextureHandle)> {
@@ -2132,11 +2781,16 @@ impl eframe::App for App {
             self.picture = Some(Arc::new(picture.picture));
             self.serial = self.serial.wrapping_add(1);
         }
+        if !self.player.is_loading() {
+            self.condense_preroll = false;
+        }
         self.update_external_audio();
-        if self
-            .clock
-            .tick(ctx, self.playback.show_clock && self.player.has_source())
-        {
+        self.poll_subtitle_job();
+        self.translator.poll(ctx);
+        if self.clock.tick(
+            ctx,
+            self.playback.time.show_clock && self.player.has_source(),
+        ) {
             if self.player.is_playing() {
                 self.toggle_playback();
             }
@@ -2144,6 +2798,8 @@ impl eframe::App for App {
             self.clock.elapsed = None;
         }
         self.update_captions();
+        self.poll_subtitle_optimization(ctx);
+        self.condense_playback(ctx);
         self.save_playback_preferences();
         if !self.history_saved
             || (self.picture.is_some()
@@ -2159,7 +2815,12 @@ impl eframe::App for App {
             && self.wheel_seek.is_none()
             && self.clock.elapsed.is_none()
         {
-            self.playlist_step(ctx, true, false);
+            if self.playback.loop_video {
+                self.player.play_from(0.0);
+                self.learning.clear_follow();
+            } else {
+                self.playlist_step(ctx, true, false);
+            }
         }
         self.publish_media_controls();
         if let Some(delay) = self.player.repaint_after() {
@@ -2205,19 +2866,24 @@ impl eframe::App for App {
                     .is_some_and(|point| panel.contains(point));
                 ctx.request_repaint_after(Duration::from_millis(50));
             }
+            let can_edit_captions =
+                !self.subtitle_work_pending() && !self.player.captions_loading();
             if let Some(action) = self.sidebar.show(
                 ui,
                 panel,
                 self.path.as_deref().map(|path| (path, self.queued)),
-                self.playback.show_clock,
+                self.playback.time,
                 drop_hovered,
                 |ui| {
                     self.learning.show(
                         ui,
                         &self.player,
                         self.selected_caption,
-                        self.playback.captions,
-                        &mut self.playback.follow,
+                        self.playback.follow,
+                        can_edit_captions,
+                        self.playback
+                            .translation_enabled
+                            .then_some(&self.translator),
                     )
                 },
             ) {
@@ -2253,7 +2919,7 @@ impl eframe::App for App {
         self.pointer = pointer;
 
         let show_controls = !self.player.is_playing()
-            || self.player.is_loading()
+            || (self.player.is_loading() && !self.condense_preroll)
             || self.menu.is_some()
             || matches!(self.video_dialog, Some(dialogs::Dialog::Alarm))
             || self.drag.is_some()
@@ -2294,7 +2960,7 @@ impl eframe::App for App {
         if !self.player.has_source() {
             self.empty(ui, screen);
             self.title_bar(ui, screen);
-            self.show_video_dialog(&ctx);
+            self.show_video_dialog(&ctx, screen);
             return;
         }
 
@@ -2351,24 +3017,28 @@ impl eframe::App for App {
                 );
             }
         }
-        self.paint_captions(ui, screen, video_rect, show_controls, position);
-        if self.playback.show_clock {
+        if !self.paint_subtitle_progress(ui, screen, show_controls) {
+            self.paint_captions(ui, screen, video_rect, show_controls, position);
+        }
+        if self.playback.time.show_clock || self.playback.time.show_remaining {
             self.clock.paint(
                 ui,
                 screen,
-                self.playback.clock_size,
+                self.playback.time,
+                self.player.duration().map(|duration| (duration, position)),
                 &mut self.clock_drag,
-                &mut self.learning.media.clock_position,
+                &mut self.learning.media.clock,
             );
         }
         self.clock.paint_alarm(ui, video_rect.unwrap_or(screen));
         if !ui.input(|i| i.pointer.primary_down()) {
             self.finish_overlay_drag();
         }
-        // The volume control gets first use of the wheel in its own hover area.
+        // Controls and overlays get first use of the wheel in their hover areas.
         if response.hovered()
             && self.menu.is_none()
             && self.video_dialog.is_none()
+            && self.subtitle_editor.is_none()
             && self.dialog.is_none()
             && self.drag.is_none()
             && !egui::Popup::is_any_open(&ctx)
@@ -2391,10 +3061,15 @@ impl eframe::App for App {
         {
             self.playback_cue = None;
         }
-        self.show_video_dialog(&ctx);
+        self.show_video_dialog(&ctx, screen);
+        self.show_subtitle_editor(&ctx);
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.translator.stop();
+        if let Some(job) = self.subtitle_job.take() {
+            job.stop();
+        }
         self.finish_overlay_drag();
         self.save_playback_preferences();
         self.save_history(true);

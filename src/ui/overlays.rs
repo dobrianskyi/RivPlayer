@@ -7,27 +7,36 @@ use eframe::egui::{
 
 use super::{
     controls::{Icon, PANEL_BACKGROUND, PANEL_BORDER, WHITE, draw_scaled},
-    preferences::{ClockSize, OverlayPosition},
+    preferences::{ClockSize, OverlayPlacement, OverlayPosition, TimeDisplay},
+    wheel_step,
 };
 
 #[derive(Clone, Copy)]
 pub enum TimeAction {
-    Visibility(bool),
+    ToggleClock,
+    ToggleRemaining,
     Alarm,
 }
 
-pub fn time_menu(ui: &mut egui::Ui, visible: bool) -> Option<TimeAction> {
+pub fn time_menu(ui: &mut egui::Ui, display: TimeDisplay) -> Option<TimeAction> {
     let mut choice = None;
     ui.menu_button("Time", |ui| {
-        for (show, label) in [(true, "Show"), (false, "Hide")] {
-            if ui.selectable_label(visible == show, label).clicked() {
-                choice = Some(TimeAction::Visibility(show));
+        for (mut enabled, label, action) in [
+            (display.show_clock, "Show clock", TimeAction::ToggleClock),
+            (
+                display.show_remaining,
+                "Time remaining",
+                TimeAction::ToggleRemaining,
+            ),
+        ] {
+            if ui.checkbox(&mut enabled, label).changed() {
+                choice = Some(action);
             }
         }
-        if ui.button("Alarm…").clicked() {
-            choice = Some(TimeAction::Alarm);
-        }
     });
+    if ui.button("Alarm…").clicked() {
+        choice = Some(TimeAction::Alarm);
+    }
     if choice.is_some() {
         ui.close();
     }
@@ -47,7 +56,7 @@ impl Drag {
         id: &'static str,
         default: Rect,
         area: Rect,
-        custom: &mut Option<OverlayPosition>,
+        placement: &mut OverlayPlacement,
     ) -> Rect {
         let fit = |center: Pos2| {
             let half = (default.size() * 0.5).min(area.size() * 0.5);
@@ -56,12 +65,13 @@ impl Drag {
                 default.size(),
             )
         };
-        let mut rect = custom.map_or(default, |pos| {
+        let mut rect = placement.position.map_or(default, |pos| {
             fit(area.min + area.size() * vec2(pos.x, pos.y))
         });
         let response = ui.interact(rect, ui.scope_id().with(id), Sense::click_and_drag());
         if response.double_clicked_by(PointerButton::Primary) {
-            self.dirty |= custom.take().is_some();
+            self.dirty |= *placement != OverlayPlacement::default();
+            *placement = OverlayPlacement::default();
             self.offset = None;
             rect = default;
             ui.ctx().request_repaint();
@@ -77,7 +87,7 @@ impl Drag {
             if self.dirty || center.distance_sq(rect.center()) > 9.0 {
                 rect = fit(center);
                 let fraction = (rect.center() - area.min) / area.size();
-                *custom = Some(OverlayPosition {
+                placement.position = Some(OverlayPosition {
                     x: fraction.x,
                     y: fraction.y,
                 });
@@ -97,6 +107,15 @@ impl Drag {
                 Stroke::new(1.0, Color32::from_white_alpha(108)),
                 StrokeKind::Outside,
             );
+        }
+        if response.hovered() {
+            let zoom = (placement.zoom + wheel_step(ui.ctx()) as i8)
+                .clamp(OverlayPlacement::MIN_ZOOM, OverlayPlacement::MAX_ZOOM);
+            if zoom != placement.zoom {
+                placement.zoom = zoom;
+                self.dirty = true;
+                ui.ctx().request_repaint();
+            }
         }
         rect
     }
@@ -176,28 +195,56 @@ impl Clock {
         &self,
         ui: &egui::Ui,
         video: Rect,
-        size: ClockSize,
+        display: TimeDisplay,
+        playback: Option<(f64, f64)>,
         drag: &mut Drag,
-        position: &mut Option<OverlayPosition>,
+        placement: &mut OverlayPlacement,
     ) {
-        let size = match size {
+        let mut text = String::new();
+        if display.show_clock {
+            text.push_str(&self.text);
+        }
+        if display.show_remaining
+            && let Some((duration, position)) = playback
+            && duration.is_finite()
+            && duration > 0.0
+        {
+            if !text.is_empty() {
+                text.push_str("  ");
+            }
+            text.push_str(&remaining_text(duration, position));
+        }
+        if text.is_empty() {
+            return;
+        }
+        let mut scale = placement.scale();
+        let font_size = match display.clock_size {
             ClockSize::Small => 15.0,
             ClockSize::Medium => 21.0,
             ClockSize::Large => 30.0,
         };
         let painter = ui.painter();
-        let label =
-            painter.layout_no_wrap(self.text.clone(), FontId::monospace(size), Color32::WHITE);
-        let size = label.size() + vec2(18.0, 8.0);
+        let layout = |scale| {
+            painter.layout_no_wrap(text.clone(), FontId::monospace(font_size * scale), WHITE)
+        };
+        let mut label = layout(scale);
+        let max_width = (video.width() - 38.0).max(1.0);
+        let width = label.size().x + 18.0 * scale;
+        if width > max_width {
+            scale *= max_width / width;
+            label = layout(scale);
+        }
+        let padding = vec2(9.0, 4.0) * scale;
+        let size = label.size() + padding * 2.0;
         let default = Rect::from_min_size(
             pos2(video.right() - size.x - 26.0, video.top() + 53.0),
             size,
         );
-        let rect = drag.place(ui, "clock-overlay", default, drag_area(video), position);
+        let rect = drag.place(ui, "clock-overlay", default, drag_area(video), placement);
         ui.painter()
-            .rect_filled(rect, 6.0, Color32::from_black_alpha(191));
+            .rect_filled(rect, 6.0 * scale, Color32::from_black_alpha(191));
         ui.painter()
-            .galley(rect.min + vec2(9.0, 4.0), label, Color32::WHITE);
+            .galley(rect.min + padding, label, Color32::WHITE);
     }
 
     pub fn settings(&mut self, ui: &mut egui::Ui) -> bool {
@@ -294,6 +341,31 @@ impl Clock {
             detail_color,
         );
     }
+}
+
+fn remaining_text(duration: f64, position: f64) -> String {
+    let seconds = (duration - position.max(0.0)).max(0.0).ceil() as u64;
+    let total_hours = duration.ceil() as u64 / 3600;
+    if total_hours == 0 {
+        format!("−{:02}:{:02}", seconds / 60, seconds % 60)
+    } else {
+        let width = total_hours.to_string().len();
+        format!(
+            "−{:0width$}:{:02}:{:02}",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        )
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn countdown_rounds_up_and_keeps_its_width_across_hour_boundaries() {
+    assert_eq!(remaining_text(65.0, 4.7), "−01:01");
+    assert_eq!(remaining_text(65.0, 65.2), "−00:00");
+    assert_eq!(remaining_text(3605.0, 4.0), "−1:00:01");
+    assert_eq!(remaining_text(3605.0, 6.0), "−0:59:59");
 }
 
 fn local_time(epoch: u64) -> Option<String> {

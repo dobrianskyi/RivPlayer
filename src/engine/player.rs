@@ -472,6 +472,25 @@ impl Player {
         }
     }
 
+    pub fn finish(&mut self) {
+        let end = self.duration().unwrap_or_else(|| self.position());
+        self.cancel_repeat_preroll();
+        self.session = None;
+        self.next_frame = None;
+        self.start_pending = None;
+        self.preroll = false;
+        self.finish_at(end);
+    }
+
+    fn finish_at(&mut self, end: f64) {
+        self.wants_play = false;
+        self.reached_end = true;
+        self.retire_audio();
+        let mut clock = self.clock.lock().unwrap();
+        clock.start = None;
+        clock.position = end.max(0.0);
+    }
+
     pub fn repeat(&self) -> Option<Repeat> {
         self.repeat
     }
@@ -745,6 +764,18 @@ impl Player {
         self.transcript_load.is_some()
     }
 
+    pub fn has_text_cues(&self, track: Captions) -> bool {
+        match track {
+            Captions::Track(_) => true,
+            Captions::Sidecar => matches!(self.sidecar, Some(Sidecar::Text(_))),
+            Captions::Off => false,
+        }
+    }
+
+    pub fn captions_loading(&self) -> bool {
+        self.pending_sidecar.is_some()
+    }
+
     pub fn cues(&self, track: Captions) -> &[Cue] {
         match track {
             Captions::Track(id) => self
@@ -908,10 +939,11 @@ impl Player {
                     }
                     cues.push_back(cue);
                 }
-                Notice::Pipeline(Event::Sidecar(sidecar))
+                Notice::Pipeline(Event::Sidecar(path, sidecar))
                     if !self.external && self.sidecar.is_none() =>
                 {
                     self.sidecar = Some(sidecar);
+                    self.sidecar_path = Some(path);
                 }
                 Notice::Pipeline(Event::Notice(message)) => self.notice = Some(message),
                 Notice::Pipeline(Event::End(end)) => self.decoded_end = Some(end),
@@ -971,12 +1003,7 @@ impl Player {
             && time >= end
             && self.next_frame.is_none()
         {
-            self.wants_play = false;
-            self.reached_end = true;
-            self.retire_audio();
-            let mut clock = self.clock.lock().unwrap();
-            clock.start = None;
-            clock.position = end.max(0.0);
+            self.finish_at(end);
         }
         frame
     }

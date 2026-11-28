@@ -7,11 +7,12 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 use super::preferences::{
-    ClickAction, ClockSize, MediaSettings, MouseSettings, OverlayPosition, PlaybackSettings,
-    SidebarView, SubtitleChoice, Tab, WHEEL_SEEK_RANGE,
+    ClickAction, ClockSize, MediaSettings, MouseSettings, OriginalSubtitles, OverlayPlacement,
+    OverlayPosition, PlaybackSettings, SidebarView, SubtitleChoice, Tab, TimeDisplay,
+    WHEEL_SEEK_RANGE,
 };
 
 pub struct Library(Connection);
@@ -59,7 +60,7 @@ impl Library {
         )
     }
 
-    fn open() -> Result<Self> {
+    fn path() -> Result<PathBuf> {
         let data = std::env::var_os("XDG_DATA_HOME")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
@@ -67,14 +68,60 @@ impl Library {
                 std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
             })
             .context("Local data directory is unavailable")?;
-        let dir = data.join("rivplayer");
-        let path = dir.join("library.sqlite3");
+        let path = data.join("rivplayer/library.sqlite3");
         let legacy = data.join("rvideoplayer/library.sqlite3");
         if !path.try_exists()? && legacy.try_exists()? {
-            return Self::init(Connection::open(legacy)?);
+            return Ok(legacy);
         }
-        fs::create_dir_all(&dir)?;
+        Ok(path)
+    }
+
+    fn open() -> Result<Self> {
+        let path = Self::path()?;
+        fs::create_dir_all(path.parent().context("Missing library directory")?)?;
         Self::init(Connection::open(path)?)
+    }
+
+    pub fn startup_hardware_acceleration() -> Result<bool> {
+        let path = Self::path()?;
+        if !path.try_exists()? {
+            return Ok(true);
+        }
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.busy_timeout(Duration::from_millis(80))?;
+        Self::read_hardware_acceleration(&db)
+    }
+
+    fn read_hardware_acceleration(db: &Connection) -> Result<bool> {
+        let has_preference: bool = db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('ui_preferences')
+                            WHERE name='hardware_acceleration')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_preference {
+            return Ok(true);
+        }
+        Ok(db
+            .query_row(
+                "SELECT hardware_acceleration FROM ui_preferences WHERE id=1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(true))
+    }
+
+    pub fn hardware_acceleration(&self) -> Result<bool> {
+        Self::read_hardware_acceleration(&self.0)
+    }
+
+    pub fn save_hardware_acceleration(&self, enabled: bool) -> Result<()> {
+        self.0.execute(
+            "UPDATE ui_preferences SET hardware_acceleration=?1 WHERE id=1",
+            [enabled],
+        )?;
+        Ok(())
     }
 
     pub fn temporary() -> Result<Self> {
@@ -161,9 +208,24 @@ impl Library {
         let schema = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for (table, column, definition) in [
             (
+                "ui_preferences",
+                "hardware_acceleration",
+                "INTEGER NOT NULL DEFAULT 1",
+            ),
+            (
                 "playback_preferences",
                 "show_ab",
                 "INTEGER NOT NULL DEFAULT 1",
+            ),
+            (
+                "playback_preferences",
+                "loop_media",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "playback_preferences",
+                "loop_mode",
+                "INTEGER NOT NULL DEFAULT 0",
             ),
             (
                 "playback_preferences",
@@ -172,15 +234,36 @@ impl Library {
             ),
             (
                 "playback_preferences",
+                "show_time_remaining",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "playback_preferences",
                 "clock_size",
                 "INTEGER NOT NULL DEFAULT 1",
             ),
-            ("playback_preferences", "show_cc", "INTEGER"),
+            (
+                "playback_preferences",
+                "translation_enabled",
+                "INTEGER NOT NULL DEFAULT 1",
+            ),
             ("media_preferences", "clock_x", "REAL"),
             ("media_preferences", "clock_y", "REAL"),
             ("media_preferences", "caption_x", "REAL"),
             ("media_preferences", "caption_y", "REAL"),
+            (
+                "media_preferences",
+                "clock_zoom",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "media_preferences",
+                "caption_zoom",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             ("media_preferences", "external_audio_path", "BLOB"),
+            ("media_preferences", "original_subtitle_track", "INTEGER"),
+            ("media_preferences", "original_subtitle_path", "BLOB"),
         ] {
             let exists: bool = schema.query_row(
                 "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
@@ -192,6 +275,15 @@ impl Library {
                     &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
                     [],
                 )?;
+                if column == "loop_mode" {
+                    schema.execute(
+                        "UPDATE playback_preferences SET loop_mode = CASE
+                            WHEN loop_media = 0 THEN 0
+                            WHEN show_ab = 0 THEN 1
+                            ELSE 3 END",
+                        [],
+                    )?;
+                }
             }
         }
         schema.commit()?;
@@ -237,13 +329,14 @@ impl Library {
 
     pub fn playback_settings(&self) -> Result<PlaybackSettings> {
         Ok(self.0.query_row(
-            "SELECT rate, volume, muted, voice, captions, follow, show_ab, show_clock, clock_size,
-                    COALESCE(show_cc, captions)
+            "SELECT rate, volume, muted, voice, captions, follow, loop_mode, show_clock, clock_size, show_time_remaining,
+                    translation_enabled
              FROM playback_preferences WHERE id = 1",
             [],
             |row| {
                 let rate: f64 = row.get(0)?;
                 let volume: f32 = row.get(1)?;
+                let loop_mode: i64 = row.get(6)?;
                 Ok(PlaybackSettings {
                     rate: if (0.25..=2.0).contains(&rate) {
                         rate
@@ -258,14 +351,18 @@ impl Library {
                     muted: row.get(2)?,
                     voice: row.get(3)?,
                     captions: row.get(4)?,
-                    show_cc: row.get(9)?,
+                    translation_enabled: row.get(10)?,
                     follow: row.get(5)?,
-                    show_ab: row.get(6)?,
-                    show_clock: row.get(7)?,
-                    clock_size: match row.get(8)? {
-                        0_i64 => ClockSize::Small,
-                        2 => ClockSize::Large,
-                        _ => ClockSize::Medium,
+                    loop_video: matches!(loop_mode, 1 | 3),
+                    show_ab: matches!(loop_mode, 2 | 3),
+                    time: TimeDisplay {
+                        show_clock: row.get(7)?,
+                        show_remaining: row.get(9)?,
+                        clock_size: match row.get(8)? {
+                            0_i64 => ClockSize::Small,
+                            2 => ClockSize::Large,
+                            _ => ClockSize::Medium,
+                        },
                     },
                 })
             },
@@ -273,11 +370,13 @@ impl Library {
     }
 
     pub fn save_playback_settings(&self, settings: PlaybackSettings) -> Result<()> {
+        let loop_mode = u8::from(settings.loop_video) | (u8::from(settings.show_ab) << 1);
         self.0.execute(
-            "UPDATE playback_preferences SET rate=?1, volume=?2, muted=?3, voice=?4, captions=?5, follow=?6, show_ab=?7,
-                    show_clock=?8, clock_size=?9, show_cc=?10 WHERE id=1",
+            "UPDATE playback_preferences SET rate=?1, volume=?2, muted=?3, voice=?4, captions=?5, follow=?6, loop_mode=?7,
+                    show_clock=?8, clock_size=?9, show_time_remaining=?10, translation_enabled=?11 WHERE id=1",
             params![settings.rate, settings.volume, settings.muted, settings.voice, settings.captions, settings.follow,
-                    settings.show_ab, settings.show_clock, settings.clock_size as u8, settings.show_cc],
+                    loop_mode, settings.time.show_clock, settings.time.clock_size as u8, settings.time.show_remaining,
+                    settings.translation_enabled],
         )?;
         Ok(())
     }
@@ -285,7 +384,8 @@ impl Library {
     pub fn media_settings(&self, path: &Path) -> Result<MediaSettings> {
         Ok(self.0.query_row(
             "SELECT subtitle_kind, subtitle_track, subtitle_path, loop_a, loop_b, video_track, audio_track,
-                    clock_x, clock_y, caption_x, caption_y, external_audio_path
+                    clock_x, clock_y, caption_x, caption_y, external_audio_path, clock_zoom, caption_zoom,
+                    original_subtitle_track, original_subtitle_path
              FROM media_preferences WHERE path=?1",
             [path.as_os_str().as_bytes()],
             |row| {
@@ -298,13 +398,24 @@ impl Library {
                         2 => SubtitleChoice::Sidecar(row.get::<_, Option<Vec<u8>>>(2)?.map(load_path)),
                         _ => SubtitleChoice::Auto,
                     },
+                    original_subtitles: if let Some(track) = row.get(14)? {
+                        Some(OriginalSubtitles::Embedded(track))
+                    } else {
+                        row.get::<_, Option<Vec<u8>>>(15)?.map(load_path).map(OriginalSubtitles::Sidecar)
+                    },
                     a,
                     b: b.filter(|b| b.is_finite() && a.is_some_and(|a| *b - a >= 0.08)),
                     video: row.get(5)?,
                     audio: row.get(6)?,
                     external_audio: row.get::<_, Option<Vec<u8>>>(11)?.map(load_path),
-                    clock_position: overlay_position(row.get(7)?, row.get(8)?),
-                    caption_position: overlay_position(row.get(9)?, row.get(10)?),
+                    clock: OverlayPlacement {
+                        position: overlay_position(row.get(7)?, row.get(8)?),
+                        zoom: overlay_zoom(row.get(12)?),
+                    },
+                    caption: OverlayPlacement {
+                        position: overlay_position(row.get(9)?, row.get(10)?),
+                        zoom: overlay_zoom(row.get(13)?),
+                    },
                 })
             },
         ).optional()?.unwrap_or_default())
@@ -318,20 +429,30 @@ impl Library {
                 (2, None, path.as_ref().map(|p| p.as_os_str().as_bytes()))
             }
         };
+        let (original_track, original_path) = match &settings.original_subtitles {
+            Some(OriginalSubtitles::Embedded(track)) => (Some(*track), None),
+            Some(OriginalSubtitles::Sidecar(path)) => (None, Some(path.as_os_str().as_bytes())),
+            None => (None, None),
+        };
         self.0.execute(
             "INSERT INTO media_preferences(path, subtitle_kind, subtitle_track, subtitle_path, loop_a, loop_b, video_track, audio_track,
-                                           clock_x, clock_y, caption_x, caption_y, external_audio_path)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                                           clock_x, clock_y, caption_x, caption_y, external_audio_path, clock_zoom, caption_zoom,
+                                           original_subtitle_track, original_subtitle_path)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(path) DO UPDATE SET subtitle_kind=excluded.subtitle_kind, subtitle_track=excluded.subtitle_track,
                                              subtitle_path=excluded.subtitle_path, loop_a=excluded.loop_a, loop_b=excluded.loop_b,
                                              video_track=excluded.video_track, audio_track=excluded.audio_track,
                                              clock_x=excluded.clock_x, clock_y=excluded.clock_y,
                                              caption_x=excluded.caption_x, caption_y=excluded.caption_y,
-                                             external_audio_path=excluded.external_audio_path",
+                                             external_audio_path=excluded.external_audio_path,
+                                             clock_zoom=excluded.clock_zoom, caption_zoom=excluded.caption_zoom,
+                                             original_subtitle_track=excluded.original_subtitle_track,
+                                             original_subtitle_path=excluded.original_subtitle_path",
              params![path.as_os_str().as_bytes(), kind, track, sidecar, settings.a, settings.b, settings.video, settings.audio,
-                     settings.clock_position.map(|p| p.x), settings.clock_position.map(|p| p.y),
-                     settings.caption_position.map(|p| p.x), settings.caption_position.map(|p| p.y),
-                     settings.external_audio.as_ref().map(|p| p.as_os_str().as_bytes())],
+                     settings.clock.position.map(|p| p.x), settings.clock.position.map(|p| p.y),
+                     settings.caption.position.map(|p| p.x), settings.caption.position.map(|p| p.y),
+                     settings.external_audio.as_ref().map(|p| p.as_os_str().as_bytes()),
+                     settings.clock.zoom, settings.caption.zoom, original_track, original_path],
         )?;
         Ok(())
     }
@@ -702,6 +823,13 @@ fn overlay_position(x: Option<f32>, y: Option<f32>) -> Option<OverlayPosition> {
     ((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)).then_some(OverlayPosition { x, y })
 }
 
+fn overlay_zoom(zoom: i64) -> i8 {
+    zoom.clamp(
+        i64::from(OverlayPlacement::MIN_ZOOM),
+        i64::from(OverlayPlacement::MAX_ZOOM),
+    ) as i8
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -747,7 +875,7 @@ mod tests {
     }
 
     #[test]
-    fn learning_settings_survive_reopening_and_are_scoped_to_the_file() -> Result<()> {
+    fn playback_and_learning_settings_survive_reopening() -> Result<()> {
         let db = Library::temporary()?;
         assert_eq!(db.playback_settings()?, PlaybackSettings::default());
         let playback = PlaybackSettings {
@@ -756,11 +884,15 @@ mod tests {
             muted: true,
             voice: true,
             captions: true,
-            show_cc: true,
+            translation_enabled: false,
             follow: false,
-            show_ab: false,
-            show_clock: true,
-            clock_size: ClockSize::Large,
+            loop_video: true,
+            show_ab: true,
+            time: TimeDisplay {
+                show_clock: true,
+                show_remaining: true,
+                clock_size: ClockSize::Large,
+            },
         };
         let view = SidebarView {
             open: true,
@@ -771,16 +903,26 @@ mod tests {
         let second = Path::new("second.mkv");
         let first_media = MediaSettings {
             subtitles: SubtitleChoice::Sidecar(Some(load_path(b"/tmp/dialog-\xFF.ass".to_vec()))),
+            original_subtitles: Some(OriginalSubtitles::Sidecar(load_path(
+                b"/tmp/original-\xFE.srt".to_vec(),
+            ))),
             video: Some(1),
             audio: Some(2),
             external_audio: Some(load_path(b"/tmp/dialog-\xFF.flac".to_vec())),
             a: Some(6.12),
             b: Some(9.84),
-            clock_position: Some(OverlayPosition { x: 0.30, y: 0.72 }),
-            caption_position: Some(OverlayPosition { x: 0.62, y: 0.22 }),
+            clock: OverlayPlacement {
+                position: Some(OverlayPosition { x: 0.30, y: 0.72 }),
+                zoom: 3,
+            },
+            caption: OverlayPlacement {
+                position: Some(OverlayPosition { x: 0.62, y: 0.22 }),
+                zoom: -2,
+            },
         };
         let second_media = MediaSettings {
             subtitles: SubtitleChoice::Embedded(4),
+            original_subtitles: Some(OriginalSubtitles::Embedded(2)),
             ..Default::default()
         };
         db.save_sidebar_view(view)?;
@@ -802,14 +944,37 @@ mod tests {
     }
 
     #[test]
-    fn existing_playback_settings_restore_subtitle_and_ab_controls() -> Result<()> {
+    fn hardware_acceleration_defaults_to_on_and_can_be_read_at_startup() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE ui_preferences (
+                id INTEGER PRIMARY KEY, sidebar_open INTEGER, sidebar_tab INTEGER,
+                selected_playlist INTEGER, single_click INTEGER, double_click INTEGER,
+                wheel_seconds INTEGER
+             );",
+        )?;
+        assert!(Library::read_hardware_acceleration(&db)?);
+
+        let db = Library::init(db)?;
+        assert!(db.hardware_acceleration()?);
+        db.save_hardware_acceleration(false)?;
+        let db = Library::init(db.0)?;
+        assert!(!db.hardware_acceleration()?);
+        db.save_hardware_acceleration(true)?;
+        assert!(db.hardware_acceleration()?);
+        Ok(())
+    }
+
+    #[test]
+    fn existing_loop_off_hides_ab_controls_and_preserves_other_settings() -> Result<()> {
         let db = Connection::open_in_memory()?;
         db.execute_batch(
             "CREATE TABLE playback_preferences (
                  id INTEGER PRIMARY KEY,
-                 rate REAL, volume REAL, muted INTEGER, voice INTEGER, captions INTEGER, follow INTEGER
+                 rate REAL, volume REAL, muted INTEGER, voice INTEGER, captions INTEGER, follow INTEGER,
+                 loop_media INTEGER, show_ab INTEGER
              );
-             INSERT INTO playback_preferences VALUES (1, 1.25, 1.5, 0, 1, 1, 0);",
+             INSERT INTO playback_preferences VALUES (1, 1.25, 1.5, 0, 1, 1, 0, 0, 1);",
         )?;
         let db = Library::init(db)?;
         assert_eq!(
@@ -819,7 +984,6 @@ mod tests {
                 volume: 1.5,
                 voice: true,
                 captions: true,
-                show_cc: true,
                 follow: false,
                 ..Default::default()
             }

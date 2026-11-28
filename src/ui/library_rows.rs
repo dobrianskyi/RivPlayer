@@ -15,20 +15,22 @@ use super::{
     controls::{Icon, draw, timestamp},
     library::{Entry, Library, List, title},
     overlays::{TimeAction, time_menu},
+    preferences::TimeDisplay,
     preview,
 };
 
 const HEIGHT: f32 = 54.0;
 const PITCH: f32 = 60.0;
-const OUTLINE: Color32 = Color32::from_rgb(141, 173, 238);
-const FG: Color32 = Color32::from_rgb(238, 242, 249);
-const MUTED: Color32 = Color32::from_rgb(164, 176, 194);
+const OUTLINE: Color32 = Color32::from_gray(150);
+const FG: Color32 = Color32::from_gray(241);
+const MUTED: Color32 = Color32::from_gray(170);
 
 pub enum Edit {
     Open(i64, PathBuf),
     Reveal(PathBuf),
     Remove(i64, PathBuf),
     Clear,
+    AddToPlaylist(PathBuf),
     Favorite(PathBuf, bool),
     Reorder(i64, Option<i64>),
     Time(TimeAction),
@@ -36,7 +38,7 @@ pub enum Edit {
 
 pub struct MenuState<'a> {
     pub favorites: &'a HashSet<PathBuf>,
-    pub show_clock: bool,
+    pub time_display: TimeDisplay,
 }
 
 struct Drag {
@@ -236,11 +238,8 @@ impl Rows {
                         ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                         if in_list {
                             let gap = row_rect(area, to as f32 * PITCH).shrink2(vec2(0.5, 1.5));
-                            ui.painter().rect_filled(
-                                gap,
-                                7.0,
-                                Color32::from_rgba_unmultiplied(93, 122, 182, 27),
-                            );
+                            ui.painter()
+                                .rect_filled(gap, 7.0, Color32::from_white_alpha(27));
                             ui.painter().rect_stroke(
                                 gap,
                                 7.0,
@@ -301,12 +300,28 @@ impl Rows {
                             List::Playlist(_) => "Remove from Playlist",
                             List::Favorites => "Remove from Favorites",
                         });
+                    let add_to_playlist = (list == List::History).then(|| {
+                        let response = ui.interact(
+                            playlist_add_rect(rect),
+                            key.with("playlist-add"),
+                            Sense::click(),
+                        );
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, "Add to Playlist")
+                        });
+                        response
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Add to Playlist")
+                    });
                     let cover = self.texture(&ctx, db, entry);
                     let selected = active == Some(entry.id);
-                    let whole = body
+                    let mut whole = body
                         .union(thumb.clone())
                         .union(grip.clone())
                         .union(remove.clone());
+                    if let Some(add) = &add_to_playlist {
+                        whole = whole.union(add.clone());
+                    }
                     paint_row(
                         ui.painter(),
                         rect,
@@ -315,6 +330,7 @@ impl Rows {
                         selected,
                         whole.hovered(),
                         false,
+                        add_to_playlist.is_some(),
                     );
                     if self.drag.is_none()
                         && (thumb.drag_started_by(PointerButton::Primary)
@@ -333,14 +349,22 @@ impl Rows {
                     if self.drag.is_some() || released && drag.is_some() {
                         continue;
                     }
-                    if body.clicked() || thumb.clicked() {
-                        edit = Some(Edit::Open(entry.id, entry.path.clone()));
-                    }
-                    if remove.clicked() {
+                    if add_to_playlist
+                        .as_ref()
+                        .is_some_and(egui::Response::clicked)
+                    {
+                        edit = Some(Edit::AddToPlaylist(entry.path.clone()));
+                    } else if remove.clicked() {
                         edit = Some(Edit::Remove(entry.id, entry.path.clone()));
+                    } else if body.clicked() || thumb.clicked() {
+                        edit = Some(Edit::Open(entry.id, entry.path.clone()));
                     }
                     whole.context_menu(|ui| {
                         ui.set_min_width(174.0);
+                        if list == List::History && ui.button("Add to Playlist").clicked() {
+                            edit = Some(Edit::AddToPlaylist(entry.path.clone()));
+                            ui.close();
+                        }
                         let favorite = menu.favorites.contains(&entry.path);
                         if ui
                             .button(if favorite {
@@ -358,7 +382,7 @@ impl Rows {
                             ui.close();
                         }
                         if matches!(list, List::Playlist(_))
-                            && let Some(action) = time_menu(ui, menu.show_clock)
+                            && let Some(action) = time_menu(ui, menu.time_display)
                         {
                             edit = Some(Edit::Time(action));
                         }
@@ -385,7 +409,11 @@ impl Rows {
                             }
                         }
                     });
-                    if !grip.hovered() && !remove.hovered() && !whole.context_menu_opened() {
+                    if !grip.hovered()
+                        && !remove.hovered()
+                        && add_to_playlist.as_ref().is_none_or(|add| !add.hovered())
+                        && !whole.context_menu_opened()
+                    {
                         file_tooltip(&whole, &entry.path);
                     }
                 }
@@ -405,6 +433,7 @@ impl Rows {
                 active == Some(entry.id),
                 false,
                 true,
+                list == List::History,
             );
         }
         edit
@@ -419,8 +448,8 @@ fn file_tooltip(response: &egui::Response, path: &Path) {
         .width(width);
     tooltip.popup = tooltip.popup.frame(
         egui::Frame::new()
-            .fill(Color32::from_rgb(26, 33, 47))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(64, 79, 105)))
+            .fill(Color32::from_gray(28))
+            .stroke(Stroke::new(1.0, Color32::from_gray(72)))
             .corner_radius(8.0)
             .inner_margin(11.0),
     );
@@ -486,6 +515,10 @@ fn remove_rect(rect: Rect) -> Rect {
     Rect::from_center_size(pos2(rect.right() - 14.0, rect.center().y), vec2(22.0, 26.0))
 }
 
+fn playlist_add_rect(rect: Rect) -> Rect {
+    Rect::from_center_size(pos2(rect.right() - 62.0, rect.center().y), vec2(22.0, 26.0))
+}
+
 fn paint_row(
     painter: &Painter,
     rect: Rect,
@@ -494,6 +527,7 @@ fn paint_row(
     active: bool,
     hovered: bool,
     floating: bool,
+    show_playlist_add: bool,
 ) {
     if floating {
         painter.rect_filled(
@@ -503,22 +537,22 @@ fn paint_row(
         );
     }
     let background = match (floating, active, hovered) {
-        (true, _, _) => Color32::from_rgb(44, 56, 79),
-        (_, true, _) => Color32::from_rgb(39, 54, 77),
-        (_, _, true) => Color32::from_rgb(34, 44, 62),
-        _ => Color32::from_rgb(29, 36, 50),
+        (true, _, _) => Color32::from_gray(48),
+        (_, true, _) => Color32::from_gray(43),
+        (_, _, true) => Color32::from_gray(35),
+        _ => Color32::from_gray(27),
     };
     painter.rect_filled(rect, 7.0, background);
     if floating || active {
         let edge = if floating {
             OUTLINE
         } else {
-            Color32::from_rgb(64, 84, 116)
+            Color32::from_gray(67)
         };
         painter.rect_stroke(rect, 7.0, Stroke::new(1.0, edge), StrokeKind::Inside);
     }
     let thumb = thumbnail_rect(rect);
-    painter.rect_filled(thumb, 5.0, Color32::from_rgb(45, 55, 73));
+    painter.rect_filled(thumb, 5.0, Color32::from_gray(43));
     if let Some(cover) = cover {
         painter.image(
             cover.id(),
@@ -530,7 +564,12 @@ fn paint_row(
         draw(painter, thumb.center(), Icon::Play, MUTED);
     }
     let left = thumb.right() + 8.0;
-    let right = grip_rect(rect).left() - 4.0;
+    let first_action = if show_playlist_add {
+        playlist_add_rect(rect)
+    } else {
+        grip_rect(rect)
+    };
+    let right = first_action.left() - 4.0;
     if right > left {
         let info = match (entry.position, entry.duration, entry.finished) {
             (_, Some(duration), true) => format!("Watched · {}", timestamp(duration)),
@@ -561,6 +600,9 @@ fn paint_row(
             FontId::proportional(12.0),
             MUTED,
         );
+    }
+    if show_playlist_add {
+        draw(painter, first_action.center(), Icon::PlaylistAdd, MUTED);
     }
     draw(painter, grip_rect(rect).center(), Icon::Grip, MUTED);
     draw(painter, remove_rect(rect).center(), Icon::Remove, MUTED);

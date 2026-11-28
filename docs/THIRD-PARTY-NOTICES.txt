@@ -109,8 +109,16 @@ calloop 0.13.0 | MIT
   Source: https://crates.io/api/v1/crates/calloop/0.13.0/download
   Notice references: 30
 
+calloop 0.14.5 | MIT
+  Source: https://crates.io/api/v1/crates/calloop/0.14.5/download
+  Notice references: 30
+
 calloop-wayland-source 0.3.0 | MIT
   Source: https://crates.io/api/v1/crates/calloop-wayland-source/0.3.0/download
+  Notice references: 31
+
+calloop-wayland-source 0.4.1 | MIT
+  Source: https://crates.io/api/v1/crates/calloop-wayland-source/0.4.1/download
   Notice references: 31
 
 cbc 0.1.2 | MIT OR Apache-2.0
@@ -277,6 +285,10 @@ fallible-streaming-iterator 0.1.9 | MIT/Apache-2.0
   Source: https://crates.io/api/v1/crates/fallible-streaming-iterator/0.1.9/download
   Notice references: 39, 67
 
+fastrand 2.5.0 | Apache-2.0 OR MIT
+  Source: https://crates.io/api/v1/crates/fastrand/2.5.0/download
+  Notice references: 1, 7
+
 fax 0.2.7 | MIT
   Source: https://crates.io/api/v1/crates/fax/0.2.7/download
   Notice references: 68
@@ -332,6 +344,10 @@ gethostname 1.1.0 | Apache-2.0
 getrandom 0.3.4 | MIT OR Apache-2.0
   Source: https://crates.io/api/v1/crates/getrandom/0.3.4/download
   Notice references: 79, 80
+
+getrandom 0.4.3 | MIT OR Apache-2.0
+  Source: https://crates.io/api/v1/crates/getrandom/0.4.3/download
+  Notice references: 186, 79
 
 gl_generator 0.14.0 | Apache-2.0
   Source: https://crates.io/api/v1/crates/gl_generator/0.14.0/download
@@ -845,6 +861,14 @@ smithay-client-toolkit 0.19.2 | MIT
   Source: https://crates.io/api/v1/crates/smithay-client-toolkit/0.19.2/download
   Notice references: 30
 
+smithay-client-toolkit 0.20.0 | MIT
+  Source: https://crates.io/api/v1/crates/smithay-client-toolkit/0.20.0/download
+  Notice references: 30
+
+smithay-clipboard 0.7.3 | MIT
+  Source: https://crates.io/api/v1/crates/smithay-clipboard/0.7.3/download
+  Notice references: 185
+
 smol_str 0.2.2 | MIT OR Apache-2.0
   Source: https://crates.io/api/v1/crates/smol_str/0.2.2/download
   Notice references: 7, 1
@@ -916,6 +940,10 @@ syn 2.0.119 | MIT OR Apache-2.0
 syn 3.0.10 | MIT OR Apache-2.0
   Source: https://crates.io/api/v1/crates/syn/3.0.10/download
   Notice references: 2, 1
+
+tempfile 3.27.0 | MIT OR Apache-2.0
+  Source: https://crates.io/api/v1/crates/tempfile/3.27.0/download
+  Notice references: 187, 7
 
 thiserror 1.0.69 | MIT OR Apache-2.0
   Source: https://crates.io/api/v1/crates/thiserror/1.0.69/download
@@ -1027,6 +1055,14 @@ wayland-cursor 0.31.14 | MIT
 
 wayland-protocols 0.32.13 | MIT
   Source: https://crates.io/api/v1/crates/wayland-protocols/0.32.13/download
+  Notice references: 162
+
+wayland-protocols-experimental 20250721.0.1 | MIT
+  Source: https://crates.io/api/v1/crates/wayland-protocols-experimental/20250721.0.1/download
+  Notice references: 162
+
+wayland-protocols-misc 0.3.12 | MIT
+  Source: https://crates.io/api/v1/crates/wayland-protocols-misc/0.3.12/download
   Notice references: 162
 
 wayland-protocols-plasma 0.3.12 | MIT
@@ -1219,6 +1255,7 @@ thiserror-impl 2.0.21 (LICENSE-MIT)
 unicode-ident 1.0.27 (LICENSE-MIT)
 x11-dl 2.21.0 (LICENSE-MIT)
 zmij 1.0.23 (LICENSE-MIT)
+fastrand 2.5.0 (LICENSE-MIT)
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -1986,6 +2023,8 @@ vcpkg 0.2.15 (LICENSE-APACHE)
 version_check 0.9.5 (LICENSE-APACHE)
 weezl 0.1.12 (LICENSE-APACHE)
 wl-clipboard-rs 0.9.5 (LICENSE-APACHE)
+fastrand 2.5.0 (LICENSE-APACHE)
+tempfile 3.27.0 (LICENSE-APACHE)
 
 Apache License
                         Version 2.0, January 2004
@@ -3379,6 +3418,8 @@ For more information, please refer to <http://unlicense.org/>
 Notice 30
 calloop 0.13.0 (LICENSE.txt)
 smithay-client-toolkit 0.19.2 (LICENSE.txt)
+calloop 0.14.5 (LICENSE.txt)
+smithay-client-toolkit 0.20.0 (LICENSE.txt)
 
 Copyright (c) 2018 Victor Berger
 
@@ -3403,6 +3444,7 @@ THE SOFTWARE.
 ========================================================================
 Notice 31
 calloop-wayland-source 0.3.0 (LICENSE.txt)
+calloop-wayland-source 0.4.1 (LICENSE.txt)
 
 Copyright (c) 2023 Kirill Chibisov
 
@@ -6096,6 +6138,7 @@ SOFTWARE.
 ========================================================================
 Notice 79
 getrandom 0.3.4 (LICENSE-APACHE)
+getrandom 0.4.3 (LICENSE-APACHE)
 
 Apache License
                         Version 2.0, January 2004
@@ -11282,6 +11325,8 @@ wayland-protocols-plasma 0.3.12 (LICENSE.txt)
 wayland-protocols-wlr 0.3.12 (LICENSE.txt)
 wayland-scanner 0.31.11 (LICENSE.txt)
 wayland-sys 0.31.11 (LICENSE.txt)
+wayland-protocols-experimental 20250721.0.1 (LICENSE.txt)
+wayland-protocols-misc 0.3.12 (LICENSE.txt)
 
 Copyright (c) 2015 Elinor Berger
 
@@ -12514,3 +12559,88 @@ INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
 DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
+
+========================================================================
+Notice 185
+smithay-clipboard 0.7.3 (LICENSE)
+
+Copyright (c) 2018 Lucas Timmins & Victor Berger
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+========================================================================
+Notice 186
+getrandom 0.4.3 (LICENSE-MIT)
+
+Copyright (c) 2018-2026 The rust-random Project Developers
+Copyright (c) 2014 The Rust Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+========================================================================
+Notice 187
+tempfile 3.27.0 (LICENSE-MIT)
+
+Copyright (c) 2015 Steven Allen
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.

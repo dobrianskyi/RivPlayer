@@ -2,7 +2,7 @@
 
 RivPlayer is a native Linux video player written in Rust for local MP4, MKV, WebM, MOV, AVI, MPEG-TS, and more. Tested video codecs include H.264, H.265 (HEVC), AV1, VP8, and VP9.
 
-**One binary with built-in codecs.** RivPlayer compiles its container readers and software decoders directly into the executable. Play supported files without installing codec packs, FFmpeg, GStreamer, or libmpv. Optional VA-API decoding uses a compatible GPU and driver. Software decoding is available on the CPU.
+**Built-in codecs.** RivPlayer compiles its container readers and software decoders directly into the executable. Play supported files without installing codec packs, FFmpeg, GStreamer, or libmpv. Optional VA-API decoding uses a compatible GPU and driver. Software decoding is available on the CPU.
 
 RivPlayer already plays standalone audio files such as MP3 and FLAC. A dedicated music interface and support for more audio formats are planned.
 
@@ -20,13 +20,13 @@ The YouTube-inspired layout keeps the seek bar, volume, **CC**, settings, and fu
 
 ![RivPlayer with an active subtitle line, timestamped dialogue, and a repositioned clock](docs/screenshots/subtitles.png)
 
-Enable **Subtitles** in the settings menu, then use **CC** to choose an embedded track or open a subtitle file. The **Subtitles** tab lists timestamped lines. Select a line to jump to it, use **Replay** to hear it again, or enable **Repeat line** to loop it. The current line is highlighted, and auto-scroll is optional.
+Use **CC** to choose an embedded track or open a subtitle file. The **Subtitles** tab lists timestamped lines. Select a line to jump to it, use **Replay** to hear it again, or enable **Repeat line** to loop it. The current line is highlighted, and auto-scroll is optional.
 
-The **Time** setting shows a clock. Drag the clock or subtitles to move them within the video. Positions are saved per file, and double-clicking an overlay resets its position. The screenshots use *Blue Hour*, a demo clip created for RivPlayer.
+The **Time** menu offers **Show clock** and **Time remaining**. Drag the time overlay or subtitles to move them within the video. Positions are saved per file, and double-clicking an overlay resets its position. The screenshots use *Blue Hour*, a demo clip created for RivPlayer.
 
 ## Download
 
-[GitHub Releases](https://github.com/dobrianskyi/RivPlayer/releases) provides an Arch Linux package and a Linux x86_64 archive with the executable.
+[GitHub Releases](https://github.com/dobrianskyi/RivPlayer/releases) provides Arch Linux packages and Linux x86_64 archives. Packages built with the current script bundle the subtitle generator and models.
 
 **Arch Linux**
 
@@ -37,8 +37,8 @@ sudo pacman -U ./rivplayer-0.1.0-1-x86_64.pkg.tar.zst
 **Linux x86_64 archive**
 
 ```sh
-tar -xzf rivplayer-0.1.0-linux-x86_64.tar.gz
-cd rivplayer-0.1.0-linux-x86_64
+tar -xzf rivplayer-0.1.0-portable-linux-x86_64.tar.gz
+cd rivplayer-0.1.0-portable-linux-x86_64
 ./rivplayer "/path/to/video.mp4"
 ```
 
@@ -66,7 +66,7 @@ cargo build --release --locked
 ./scripts/package-arch.sh --install
 ```
 
-The packaging script takes the executable from `target/release/rivplayer` and writes the Arch Linux package to `dist/`. Add `--install` to install it with pacman. The package registers RivPlayer in the application menu and in **Open With** for supported video types. KDE can also use it as the default video player.
+The packaging script takes the executable from `target/release/rivplayer` and writes the Arch Linux package to `dist/`. Use `--portable` to create a relocatable archive with the player, the `wavo` and `llama-server` executables, and all four model files. Packaging downloads and verifies the upstream binaries and about 6.9 GB of model weights, then reuses the local copies. Both package formats include the models and executables for offline subtitle generation and translation. The translator uses the system OpenSSL 3 runtime. The Arch package registers RivPlayer in the application menu and in **Open With** for supported video types.
 
 ## Playback and library
 
@@ -74,10 +74,13 @@ The packaging script takes the executable from `target/release/rivplayer` and wr
 - Press `Space` or `K` for play and pause. Use `J`, `L`, `←`, or `→` to seek. The `0`–`9` keys jump to a fraction of the video. Press `F` for fullscreen and `Esc` to close a menu or leave fullscreen.
 - The volume slider expands to offer up to 200% gain once it reaches 100%. Adjust volume with the slider, the wheel over the volume icon, or `↑` and `↓`. Use `M` to toggle mute and `C` to toggle subtitles.
 - The settings menu offers pitch-preserving playback speeds from 0.25× to 2×. **Video track** appears when multiple video tracks are available. **Audio** selects an embedded track or loads an external audio file. The external selection is remembered per video. If the external file becomes unavailable, playback uses an embedded track. **Use original audio** restores the embedded track and clears the saved external selection.
+- Enable **Loop video** directly under **Playback speed** in the gear menu to restart the current video when it ends. With looping off, a video opened from **Playlist** advances to the next item in the list, and a video opened from **History** stops at the end. RivPlayer remembers the setting.
 - Videos fit inside the window while preserving their aspect ratio. The library opens to the right of the video. Its visibility, selected tab, and current playlist are saved.
 - Reorder entries in **History**, **Playlist**, or **Favorites** by dragging the thumbnail or handle. Hover over an entry to see its full name and path. The context menu offers **Open in File Manager** and library actions. **Clear all history** and **Clear all playlist** clear entries from their lists.
-- **Open Playlist** selects a saved list. New files go to the selected playlist or **Default Playlist**. Dropping multiple files onto the video area also starts the first file.
+- In **Playlist**, use **Open** to select a saved list, **Add Files** to add media to it, and **Create** to name a new playlist. Use **…** beside a custom playlist's name to rename or delete it. Dropping multiple files onto the video area also starts the first file.
+- In **History**, use the list-plus button or right-click a video and choose **Add to Playlist** to append it to the current playlist.
 - Right-click the video for **File → Open…**, **Settings**, and **File Information**. **Settings → Controls** configures single-click and double-click actions and the scroll-wheel seek step. The defaults are play/pause, fullscreen, and five seconds. **File Information** shows file details and the active decoder.
+- Set **Settings → General → Hardware acceleration** to **Off** and restart RivPlayer to use the CPU for video decoding and Mesa software rendering. The setting is saved locally and applies to RivPlayer. The desktop compositor continues to manage the display.
 - Seek previews are generated in a background thread and cached. Play and pause display a short overlay. Pausing stops the playback clock and releases queued samples. Resuming synchronizes video and audio to the saved position.
 - KDE media keys and the media widget use MPRIS for play, pause, seeking, and playlist navigation.
 - Local file drops work on X11 and native Wayland. Use `RIVPLAYER_WAYLAND=0` for X11 or `RIVPLAYER_WAYLAND=1` for Wayland.
@@ -86,11 +89,16 @@ History, playlists, favorites, and settings live in `$XDG_DATA_HOME/rivplayer/li
 
 ## Subtitles and language learning
 
-- **Subtitles → On** in the settings menu enables **CC**. Use **CC** to choose a track, open an external file, toggle **Show on video**, or select **Turn subtitles off**. **Show subtitle panel** or `Shift+C` opens the transcript. Embedded text cues are indexed in the background.
+- **CC** stays available during playback. Use it to choose a track, open an external file, or toggle **Show on video**. Open the **Subtitles** tab in the library or press `Shift+C` to see the transcript. Embedded text cues are indexed in the background.
+- With **CC → Auto-scroll** enabled, the transcript returns to the current playback position when you resume or seek.
+- **CC → Condense** skips gaps longer than two seconds in the selected track. Short pauses between lines play through normally. The mode applies to the open video and gives active line and A–B loops priority.
+- **CC → Optimize Subtitles** joins short fragments and absorbs standalone fillers into a neighboring cue's time span. The video overlay shows progress and clears shortly after completion. RivPlayer saves and selects an `.optimized.srt` copy beside the video. **CC → Restore Original Subtitles** returns to the previous track.
+- **CC → Generate subtitles…** asks for the language of the selected audio track. **Russian** uses GigaAM v3, **English** uses Parakeet TDT v2, and **European Languages** uses Parakeet Ultra with automatic language detection. Progress appears where the subtitles are displayed. Use **CC → Cancel subtitle generation** to stop the task. RivPlayer saves and opens the SRT next to the video and keeps previous SRT versions under numbered filenames.
+- Click **Translate subtitle** beside the captions on the video or hover over a transcript line to reveal its translation button. A click translates between English and Russian based on the line's text. Right-click the button to choose **Russian**, **English**, or **German**. Translation runs locally with Hy-MT3 and loads the model on first use. The process closes with the player and unloads its model after five idle minutes. In **Settings → General → Translation**, choose **Disabled** to hide both translation buttons and unload the model immediately.
 - Load external SRT, WebVTT, ASS/SSA, PGS (`.sup`), or VobSub (`.idx` with a matching `.sub`) from the menu or drop them onto the video. Files with the same base name as the video load automatically. ASS/SSA renders as plain text. The transcript lists timestamps for external bitmap subtitles.
 - `Shift+←` and `Shift+→` move between lines. `Shift+↓` replays the active line. `Shift+↑` toggles its loop. Right-click any line and select **Repeat this line** to loop it.
-- Press `[` to set A and `]` to set B and start repeating. `Shift+L` toggles the loop, and `Shift+R` clears both points. Points are restored per file, with repeat re-enabled manually. The player prepares the next pass while the current one is playing. **A–B** in the settings menu shows or hides the timeline buttons.
-- **Time** shows a draggable clock. Set its size in **Settings → General**. **Alarm** pauses the video and shows an in-player alert after 30, 45, 60, or 120 minutes, or a custom interval.
+- Use **A–B controls** in the gear menu to show or hide the timeline controls. Press `[` to set A and `]` to set B and start repeating. `Shift+L` toggles the range repeat, and `Shift+R` clears both points. Points are restored per file, with repeat re-enabled manually. The player prepares the next pass while the current one is playing.
+- **Time → Show clock** displays the local time. **Time → Time remaining** counts down to the end of the current video and appears to the right of the clock when both are enabled. Set the overlay size in **Settings → General**. **Alarm** pauses the video and shows an in-player alert after 30, 45, 60, or 120 minutes, or a custom interval.
 - **Voice Boost** in the **Audio** menu emphasizes an active center channel on surround tracks or boosts the speech range in the stereo center. Toggle it during playback.
 - Playback settings are saved locally. Subtitle and audio tracks, playback position, A–B points, and overlay positions can be restored per file.
 

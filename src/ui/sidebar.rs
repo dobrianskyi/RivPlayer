@@ -8,11 +8,12 @@ use anyhow::Result;
 use eframe::egui::{self, Color32, Stroke};
 
 use super::{
+    controls::PANEL_SELECTION,
     file_manager, learning,
     library::{DEFAULT_PLAYLIST, Entry, Library, List, Playlist},
     library_rows::{Edit, MenuState, Rows},
     overlays::TimeAction,
-    preferences::{SidebarView, Tab},
+    preferences::{SidebarView, Tab, TimeDisplay},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +31,12 @@ pub enum Action {
     Time(TimeAction),
 }
 
+#[derive(Default)]
+struct PlaylistNameEdit {
+    name: String,
+    playlist: Option<i64>,
+}
+
 pub struct Sidebar {
     pub open: bool,
     pub db: Library,
@@ -40,8 +47,7 @@ pub struct Sidebar {
     favorites: HashSet<PathBuf>,
     rows: Rows,
     dirty: bool,
-    playlist_name: String,
-    renaming: bool,
+    name_edit: Option<PlaylistNameEdit>,
     edit_focused: bool,
     queue_availability: Option<(QueueItem, u64, (bool, bool))>,
     reveal_error: (mpsc::Sender<String>, mpsc::Receiver<String>),
@@ -62,8 +68,7 @@ impl Sidebar {
             favorites: HashSet::new(),
             rows: Rows::new(ctx),
             dirty: true,
-            playlist_name: String::new(),
-            renaming: false,
+            name_edit: None,
             edit_focused: false,
             queue_availability: None,
             reveal_error: mpsc::channel(),
@@ -76,6 +81,7 @@ impl Sidebar {
 
     pub fn toggle_open(&mut self) {
         self.open = !self.open;
+        self.name_edit = None;
         self.rows.cancel();
         self.save_view();
     }
@@ -87,7 +93,7 @@ impl Sidebar {
     pub fn open_subtitles(&mut self) {
         self.open = true;
         self.tab = Tab::Subtitles;
-        self.renaming = false;
+        self.name_edit = None;
         self.rows.cancel();
         self.dirty = true;
         self.save_view();
@@ -209,7 +215,7 @@ impl Sidebar {
         ui: &mut egui::Ui,
         rect: egui::Rect,
         playing: Option<(&Path, Option<QueueItem>)>,
-        show_clock: bool,
+        time_display: TimeDisplay,
         drop_hovered: bool,
         subtitles: impl FnOnce(&mut egui::Ui) -> Option<learning::Command>,
     ) -> Option<Action> {
@@ -228,19 +234,21 @@ impl Sidebar {
             self.error = Some(format!("{err:#}"));
         }
         let background = if drop_hovered {
-            Color32::from_rgb(32, 42, 61)
+            Color32::from_gray(30)
         } else {
-            Color32::from_rgb(24, 27, 37)
+            Color32::from_gray(17)
         };
         ui.painter().rect_filled(rect, 0.0, background);
         ui.painter().vline(
             rect.left(),
             rect.y_range(),
-            Stroke::new(1.0, Color32::from_rgb(56, 63, 80)),
+            Stroke::new(1.0, Color32::from_gray(44)),
         );
         let action = ui
             .scope_builder(egui::UiBuilder::new().max_rect(rect.shrink(12.0)), |ui| {
                 ui.set_clip_rect(rect);
+                ui.visuals_mut().selection.bg_fill = PANEL_SELECTION;
+                ui.visuals_mut().selection.stroke.color = Color32::WHITE;
                 let mut action = None;
                 let prior = self.tab;
                 ui.horizontal(|ui| {
@@ -250,7 +258,7 @@ impl Sidebar {
                     ui.selectable_value(&mut self.tab, Tab::Subtitles, "Subtitles");
                 });
                 if self.tab != prior {
-                    self.renaming = false;
+                    self.name_edit = None;
                     self.dirty = true;
                 }
                 ui.add_space(8.0);
@@ -299,7 +307,7 @@ impl Sidebar {
                     selected,
                     MenuState {
                         favorites: &self.favorites,
-                        show_clock,
+                        time_display,
                     },
                     &self.db,
                 ) {
@@ -361,6 +369,7 @@ impl Sidebar {
                 List::Favorites => self.db.set_favorite(&path, false),
             },
             Edit::Favorite(path, enabled) => self.db.set_favorite(&path, enabled),
+            Edit::AddToPlaylist(path) => self.db.append(self.selected, &[path]).map(|_| ()),
             Edit::Reorder(id, before) => self.db.reorder(list, id, before),
         };
         self.record(result);
@@ -369,75 +378,122 @@ impl Sidebar {
 
     fn playlist_controls(&mut self, ui: &mut egui::Ui) -> Option<Action> {
         let prior = self.selected;
+        let (add_files, create) = ui
+            .horizontal_wrapped(|ui| {
+                egui::ComboBox::from_id_salt("open-playlist")
+                    .selected_text("Open")
+                    .width(63.0)
+                    .show_ui(ui, |ui| {
+                        for playlist in &self.playlists {
+                            ui.selectable_value(&mut self.selected, playlist.id, &playlist.name);
+                        }
+                    });
+                (
+                    ui.button("Add Files").clicked(),
+                    ui.button("Create").clicked(),
+                )
+            })
+            .inner;
+        if self.selected != prior {
+            self.name_edit = None;
+            self.dirty = true;
+        }
+
         let name = self
             .playlists
             .iter()
-            .find(|p| p.id == prior)
+            .find(|p| p.id == self.selected)
             .map_or("Default Playlist", |p| p.name.as_str());
-        ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("open-playlist")
-                .selected_text("Open Playlist")
-                .width(107.0)
-                .show_ui(ui, |ui| {
-                    for playlist in &self.playlists {
-                        ui.selectable_value(&mut self.selected, playlist.id, &playlist.name);
+        ui.add_space(5.0);
+        let (rename, delete) = ui
+            .allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    let mut commands = (false, false);
+                    if self.selected != DEFAULT_PLAYLIST {
+                        let menu = ui.menu_button("…", |ui| {
+                            let rename = ui.button("Rename…").clicked();
+                            let delete = ui.button("Delete Playlist").clicked();
+                            if rename || delete {
+                                ui.close();
+                            }
+                            (rename, delete)
+                        });
+                        menu.response.on_hover_text("Playlist actions");
+                        commands = menu.inner.unwrap_or_default();
                     }
-                });
-            ui.add(egui::Label::new(name).truncate());
-        });
-        if self.selected != prior {
-            self.renaming = false;
-            self.dirty = true;
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(egui::RichText::new(name).strong()).truncate());
+                    });
+                    commands
+                },
+            )
+            .inner;
+        if create {
+            self.name_edit = Some(PlaylistNameEdit::default());
         }
-        ui.horizontal(|ui| {
-            let input = ui.add(
-                egui::TextEdit::singleline(&mut self.playlist_name)
-                    .hint_text("Playlist name")
-                    .desired_width(126.0),
-            );
-            self.edit_focused = input.has_focus();
-            let confirmed = ui
-                .button(if self.renaming { "Save" } else { "Create" })
-                .clicked()
-                || (input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-            let name = self.playlist_name.trim();
-            if confirmed && !name.is_empty() {
-                let result = if self.renaming {
-                    self.db.rename(self.selected, name)
+        if rename {
+            self.name_edit = Some(PlaylistNameEdit {
+                name: name.to_owned(),
+                playlist: Some(self.selected),
+            });
+        }
+        if delete {
+            let result = self.db.remove_playlist(self.selected);
+            if result.is_ok() {
+                self.selected = DEFAULT_PLAYLIST;
+                self.name_edit = None;
+            }
+            self.record(result);
+        }
+        self.playlist_name_editor(ui, create || rename);
+        add_files.then_some(Action::AddFiles)
+    }
+
+    fn playlist_name_editor(&mut self, ui: &mut egui::Ui, focus: bool) {
+        let Some(edit) = &mut self.name_edit else {
+            return;
+        };
+        let (confirmed, cancelled) = ui
+            .horizontal_wrapped(|ui| {
+                let input = ui.add(
+                    egui::TextEdit::singleline(&mut edit.name)
+                        .id_salt("playlist-name")
+                        .hint_text("Playlist name")
+                        .desired_width(128.0),
+                );
+                if focus {
+                    input.request_focus();
+                }
+                self.edit_focused = input.has_focus();
+                let label = if edit.playlist.is_some() {
+                    "Save"
                 } else {
-                    self.db.create(name).map(|id| self.selected = id)
+                    "Create"
                 };
-                if result.is_ok() {
-                    self.playlist_name.clear();
-                    self.renaming = false;
-                }
-                self.record(result);
+                let confirmed = ui
+                    .add_enabled(!edit.name.trim().is_empty(), egui::Button::new(label))
+                    .clicked()
+                    || (input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                let cancelled =
+                    ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape));
+                (confirmed, cancelled)
+            })
+            .inner;
+        if cancelled {
+            self.name_edit = None;
+        } else if confirmed && !edit.name.trim().is_empty() {
+            let name = edit.name.trim();
+            let result = if let Some(id) = edit.playlist {
+                self.db.rename(id, name)
+            } else {
+                self.db.create(name).map(|id| self.selected = id)
+            };
+            if result.is_ok() {
+                self.name_edit = None;
             }
-        });
-        let mut action = None;
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Add Files").clicked() {
-                action = Some(Action::AddFiles);
-            }
-            if self.selected != DEFAULT_PLAYLIST {
-                if ui.button("Rename").clicked() {
-                    self.playlist_name = self
-                        .playlists
-                        .iter()
-                        .find(|p| p.id == self.selected)
-                        .map_or_else(String::new, |p| p.name.clone());
-                    self.renaming = true;
-                }
-                if ui.button("Delete playlist").clicked() {
-                    let result = self.db.remove_playlist(self.selected);
-                    if result.is_ok() {
-                        self.selected = DEFAULT_PLAYLIST;
-                        self.renaming = false;
-                    }
-                    self.record(result);
-                }
-            }
-        });
-        action
+            self.record(result);
+        }
     }
 }

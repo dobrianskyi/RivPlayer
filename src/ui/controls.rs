@@ -9,6 +9,7 @@ pub const RED: Color32 = Color32::from_rgb(255, 0, 51);
 pub const WHITE: Color32 = Color32::from_gray(245);
 pub const PANEL_BACKGROUND: Color32 = Color32::from_gray(32);
 pub const PANEL_BORDER: Color32 = Color32::from_gray(63);
+pub const PANEL_SELECTION: Color32 = Color32::from_gray(53);
 pub const ACTION_WIDTH: f32 = 27.0;
 
 #[derive(Clone, Copy)]
@@ -30,6 +31,10 @@ pub enum Icon {
     PanelClose,
     Grip,
     Remove,
+    PlaylistAdd,
+    Copy,
+    Edit,
+    Translate,
 }
 
 pub fn button(ui: &egui::Ui, rect: Rect, label: &str, icon: Icon) -> Response {
@@ -144,21 +149,18 @@ pub(super) fn draw_scaled(p: &Painter, center: Pos2, icon: Icon, color: Color32,
             }
         }
         Settings => {
-            let radius = |i: usize| if matches!(i % 4, 1 | 2) { 9.6 } else { 7.5 };
-            let gear: Vec<_> = (0..=32)
+            let outline = (0..96)
                 .map(|i| {
-                    let a = i as f32 * std::f32::consts::TAU / 32.0;
-                    at(a.cos() * radius(i), a.sin() * radius(i))
+                    let angle = i as f32 * std::f32::consts::TAU / 96.0;
+                    let tooth = ((8.0 * angle).cos() + 0.35).clamp(0.0, 1.0);
+                    let radius = 7.0 + 2.0 * tooth * tooth * (3.0 - 2.0 * tooth);
+                    let (y, x) = angle.sin_cos();
+                    at(x * radius, y * radius)
                 })
                 .collect();
-            let mut mesh = Mesh::default();
-            mesh.colored_vertex(center, color);
-            gear.iter().for_each(|&pos| mesh.colored_vertex(pos, color));
-            for i in 1..=32 {
-                mesh.add_triangle(0, i, i + 1);
-            }
-            p.add(mesh);
-            p.circle_filled(center, 3.1, Color32::from_gray(30));
+            let stroke = Stroke::new(1.6 * scale, color);
+            p.add(Shape::closed_line(outline, stroke));
+            p.circle_stroke(center, 2.8 * scale, stroke);
         }
         Fullscreen | ExitFullscreen => {
             for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
@@ -198,6 +200,47 @@ pub(super) fn draw_scaled(p: &Painter, center: Pos2, icon: Icon, color: Color32,
                     p.circle_filled(at(x, y), 1.15 * scale, color);
                 }
             }
+        }
+        PlaylistAdd => {
+            for y in [-5.5, 0.0, 5.5] {
+                line(&[(-9.0, y), (-1.5, y)], 1.65);
+            }
+            line(&[(1.5, 0.0), (9.5, 0.0)], 1.65);
+            line(&[(5.5, -4.0), (5.5, 4.0)], 1.65);
+        }
+        Copy => {
+            line(
+                &[(-3.0, -8.0), (-8.0, -8.0), (-8.0, 3.0), (-5.0, 3.0)],
+                1.65,
+            );
+            p.rect_stroke(
+                rect(-3.0, -5.0, 7.0, 8.0),
+                1.0,
+                Stroke::new(1.65 * scale, color),
+                egui::StrokeKind::Inside,
+            );
+        }
+        Edit => {
+            line(
+                &[
+                    (-7.0, 7.0),
+                    (-6.2, 2.5),
+                    (4.5, -8.0),
+                    (8.0, -4.5),
+                    (-2.5, 6.2),
+                    (-7.0, 7.0),
+                ],
+                1.65,
+            );
+            line(&[(2.0, -5.5), (5.5, -2.0)], 1.65);
+        }
+        Translate => {
+            line(&[(-9.0, -5.0), (1.5, -5.0)], 1.65);
+            line(&[(-3.8, -8.0), (-3.8, -5.0)], 1.65);
+            line(&[(-8.0, 3.5), (-3.0, -0.7), (-0.5, -5.0)], 1.65);
+            line(&[(-6.8, -2.8), (-3.0, 0.2)], 1.65);
+            line(&[(0.0, 8.0), (4.8, -1.8), (9.6, 8.0)], 1.65);
+            line(&[(1.9, 4.4), (7.7, 4.4)], 1.65);
         }
         Remove => {
             line(&[(-3.7, -3.7), (3.7, 3.7)], 1.65);

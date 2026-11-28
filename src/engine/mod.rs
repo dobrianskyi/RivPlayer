@@ -1,4 +1,5 @@
 mod av1;
+mod caption_optimization;
 mod captions;
 mod decode;
 mod metadata;
@@ -6,7 +7,8 @@ mod pipeline;
 #[cfg(feature = "vaapi")]
 mod vaapi;
 
-pub use captions::{BitmapFrame, Cue, Sidecar, active_cue, read_sidecar};
+pub use caption_optimization::OptimizedCaptions;
+pub use captions::{BitmapFrame, Cue, Sidecar, active_cue, read_sidecar, save_cue_edit};
 pub use decode::Picture;
 pub use pipeline::*;
 mod output;

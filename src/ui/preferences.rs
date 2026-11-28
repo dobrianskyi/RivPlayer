@@ -73,10 +73,32 @@ impl ClockSize {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TimeDisplay {
+    pub show_clock: bool,
+    pub show_remaining: bool,
+    pub clock_size: ClockSize,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OverlayPosition {
     pub x: f32,
     pub y: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct OverlayPlacement {
+    pub position: Option<OverlayPosition>,
+    pub zoom: i8,
+}
+
+impl OverlayPlacement {
+    pub const MIN_ZOOM: i8 = -5;
+    pub const MAX_ZOOM: i8 = 8;
+
+    pub fn scale(self) -> f32 {
+        1.12_f32.powi(i32::from(self.zoom))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -86,11 +108,11 @@ pub struct PlaybackSettings {
     pub muted: bool,
     pub voice: bool,
     pub captions: bool,
-    pub show_cc: bool,
+    pub translation_enabled: bool,
     pub follow: bool,
+    pub loop_video: bool,
     pub show_ab: bool,
-    pub show_clock: bool,
-    pub clock_size: ClockSize,
+    pub time: TimeDisplay,
 }
 
 impl Default for PlaybackSettings {
@@ -101,11 +123,11 @@ impl Default for PlaybackSettings {
             muted: false,
             voice: false,
             captions: false,
-            show_cc: false,
+            translation_enabled: true,
             follow: true,
-            show_ab: true,
-            show_clock: false,
-            clock_size: ClockSize::default(),
+            loop_video: false,
+            show_ab: false,
+            time: TimeDisplay::default(),
         }
     }
 }
@@ -118,14 +140,21 @@ pub enum SubtitleChoice {
     Sidecar(Option<PathBuf>),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OriginalSubtitles {
+    Embedded(u32),
+    Sidecar(PathBuf),
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MediaSettings {
     pub subtitles: SubtitleChoice,
+    pub original_subtitles: Option<OriginalSubtitles>,
     pub video: Option<u32>,
     pub audio: Option<u32>,
     pub external_audio: Option<PathBuf>,
     pub a: Option<f64>,
     pub b: Option<f64>,
-    pub clock_position: Option<OverlayPosition>,
-    pub caption_position: Option<OverlayPosition>,
+    pub clock: OverlayPlacement,
+    pub caption: OverlayPlacement,
 }

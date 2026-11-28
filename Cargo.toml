@@ -15,7 +15,7 @@ av1-simd = ["rav1d/asm"]
 anyhow = "1"
 cpal = "0.17.3"
 crossbeam-channel = "0.5"
-eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
 libc = "0.2"
 libbitsub-core = "1.13.2"
 opus-decoder = "0.1.1"
@@ -30,6 +30,8 @@ oxideav-mpeg4video = "0.1.10"
 oxideav-ogg = "0.1.9"
 oxideav-theora = "0.0.12"
 rusqlite = { version = "0.43", features = ["bundled"] }
+serde_json = "1"
+rustix = { version = "1.1", features = ["pty"] }
 oxideav-core = "0.1.43"
 oxideav-flac = "0.0.13"
 oxideav-h264 = "0.1.12"
@@ -46,6 +48,7 @@ rav1d = { version = "1.1.0", default-features = false, features = ["bitdepth_8",
 rfd = "0.17"
 rusty-opus = "1.1.1"
 symphonia = { version = "0.6.1", default-features = false, features = ["aac", "alac", "flac", "mp2", "mp3", "opt-simd", "pcm", "vorbis"] }
+tempfile = "3.27"
 veloce-mpegts = "0.1.7"
 wsola = "0.3"
 winit = { version = "0.30", default-features = false, features = ["x11"] }
