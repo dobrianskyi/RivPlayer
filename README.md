@@ -2,6 +2,57 @@
 
 RivPlayer is a native Linux video player written in Rust for local MP4, MKV, WebM, MOV, AVI, MPEG-TS, and more. Tested video codecs include H.264, H.265 (HEVC), AV1, VP8, and VP9.
 
+## What's new for subtitles and language learning
+
+- **Translate an English subtitle track into Russian.** Turn on **Language learning** and choose **Translate track locally · Mozilla**. Read the English line with its Russian translation underneath. Translated lines become available as the job progresses. RivPlayer saves progress beside the video so an interrupted translation can resume.
+- **Generate subtitles from speech.** For a video without a subtitle track, open **CC → Generate subtitles…** and select an installed speech model. Choose English for English speech, Russian for Russian speech, or multilingual for a supported language. You can then translate a generated English track with Mozilla.
+- **Compare two translations of one line.** Add Hy-MT to switch the current Russian line between Mozilla and Hy-MT above the subtitles. Moving to another line returns to Mozilla. Phrase translations are stored beside the video, and completed translated tracks are saved as SRT files.
+- **Study words and replay dialogue.** Hover over an English word for its Russian meaning, part of speech and English usage examples. Right-click to save it with the sentence to **Words**. Color words by frequency, analyze the whole track, slow playback, or loop a line or an A–B range.
+
+In the current source build, **Language learning → Frequency analyzer → Show frequency color legend** remembers the legend’s visibility for each video.
+
+## Install on Arch Linux x86_64
+
+Download [install-rivplayer.sh](https://github.com/dobrianskyi/RivPlayer/releases/latest/download/install-rivplayer.sh) and open a terminal in the download folder. Pick the row that matches what you want to do. Run the command as your regular user and restart RivPlayer after installation.
+
+| What you want to do | Components the installer selects | Command |
+|---|---|---|
+| Play local media, read existing subtitles and look up words | Player with offline dictionary | `bash install-rivplayer.sh --core-only` |
+| Also translate English subtitles into Russian | Player + Mozilla | `bash install-rivplayer.sh` |
+| Generate subtitles from English speech and translate them into Russian | Player + Mozilla + Wavo + English model | `bash install-rivplayer.sh --model english` |
+| Generate subtitles from Russian speech | Player + Mozilla + Wavo + Russian model | `bash install-rivplayer.sh --model russian` |
+| Transcribe speech with the multilingual model | Player + Mozilla + Wavo + multilingual model | `bash install-rivplayer.sh --model multilingual` |
+| Compare Mozilla and Hy-MT translations | Player + Mozilla + Hy-MT runtime and weights | `bash install-rivplayer.sh --model hy-mt` |
+| Use all of the above | All eight packages | `bash install-rivplayer.sh --all` |
+
+You can combine options, for example `bash install-rivplayer.sh --model english --model hy-mt`. The standard installation downloads about 111 MiB. The complete set downloads about 6.4 GiB. Downloads come from RivPlayer’s GitHub Releases. Run the same command again after a connection drop to resume. Compatible installed packages are skipped on update.
+
+### What's in the release assets?
+
+- `rivplayer-…pkg.tar.zst` contains the Arch player and dictionary. The `portable-core` archive provides both for compatible Linux x86_64 systems.
+- `rivplayer-mozilla-…` contains the translation engine **and** its English/Russian model.
+- `rivplayer-wavo-…` is the speech recognition engine. Pair it with one or more `rivplayer-model-english`, `rivplayer-model-russian` or `rivplayer-model-multilingual` packages.
+- `rivplayer-hy-mt-runtime-…` runs the alternative translator. Its weights are in five `rivplayer-model-hy-mt-….partNN` files. The installer verifies and joins them automatically.
+- `SHA256SUMS` lists the file checksums. The model build script is for maintainers. End users get ready-to-install packages.
+
+### Install without internet
+
+On a connected Arch x86_64 machine, download the full set once. Allow about 12 GiB of free space while the installer assembles it.
+
+```sh
+bash install-rivplayer.sh --prepare ./rivplayer-kit --all
+```
+
+Copy the resulting folder to the offline machine. With the required Arch system libraries already installed, run:
+
+```sh
+bash ./rivplayer-kit/install-rivplayer.sh --offline ./rivplayer-kit
+```
+
+**Upgrading from the old all-in-one package?** Leave it installed and run the installer. It selects all four models and migrates the player and its components in one pacman transaction.
+
+## Playback
+
 **Built-in codecs.** RivPlayer compiles its container readers and software decoders directly into the executable. Play supported files without installing codec packs, FFmpeg, GStreamer, or libmpv. Optional VA-API decoding uses a compatible GPU and driver. Software decoding is available on the CPU.
 
 RivPlayer already plays standalone audio files such as MP3 and FLAC. A dedicated music interface and support for more audio formats are planned.
@@ -23,37 +74,6 @@ The YouTube-inspired layout keeps the seek bar, volume, **CC**, settings, and fu
 Use **CC** to choose an embedded track or open a subtitle file. The **Subtitles** tab lists timestamped lines. Select a line to jump to it, use **Replay** to hear it again, or enable **Repeat line** to loop it. The current line is highlighted, and auto-scroll is optional.
 
 The **Time** menu offers **Show clock** and **Time remaining**. Drag the time overlay or subtitles to move them within the video. Positions are saved per file, and double-clicking an overlay resets its position. The screenshots use *Blue Hour*, a demo clip created for RivPlayer.
-
-## Download
-
-Download **install-rivplayer.sh** from the [latest GitHub release](https://github.com/dobrianskyi/RivPlayer/releases/latest). On Arch Linux x86_64, run it as your regular user:
-
-```sh
-bash install-rivplayer.sh
-```
-
-The default installation includes the player, its offline dictionary and the separate Mozilla translation pack. Use `--core-only` for playback and dictionary cards alone. Packages have independent versions. The installer skips compatible installed components and calls pacman once for the remaining packages.
-
-| Optional capability | Installer option |
-|---|---|
-| English speech recognition | `--model english` |
-| Russian speech recognition | `--model russian` |
-| Multilingual speech recognition | `--model multilingual` |
-| Alternative Hy-MT translation | `--model hy-mt` |
-| All four models | `--all` |
-
-Repeat `--model` to select multiple packs. The installer downloads prebuilt model packages from RivPlayer’s GitHub release and verifies SHA-256. The Hy-MT package is published in five parts and reassembled automatically. Run the same command again after an interrupted download to resume. The player never starts these downloads. Optional features appear after restarting the player with their matching runtime and model installed.
-
-**Upgrading from the all-in-one Arch package.** Keep the previous RivPlayer installed and run the default installer. It selects all four release model packages and migrates all features in one pacman transaction. Saved subtitles, media and user preferences live outside the package.
-
-**Offline use.** On a connected Arch x86_64 machine prepare the desired packages, then copy the directory to a machine with the required Arch system libraries:
-
-```sh
-bash install-rivplayer.sh --prepare ./rivplayer-kit --all
-bash ./rivplayer-kit/install-rivplayer.sh --offline ./rivplayer-kit
-```
-
-**Linux x86_64 core archive.** Extract the `portable-core-linux-x86_64.tar.gz` release asset and run the enclosed `rivplayer`. The archive includes the player and dictionary. Arch users can add engines and models with the installer above.
 
 RivPlayer uses the system's OpenGL and ALSA libraries for graphics and sound, with native Wayland and X11 window backends. The file chooser can use XDG Desktop Portal. Hardware decoding uses libva when a compatible driver is available.
 
