@@ -4,6 +4,7 @@ set -euo pipefail
 tag=v0.2.0
 # Assets keep their original release URLs when newer player-only releases ship.
 declare -A published=(["rivplayer-mozilla"]=v0.2.0 ["rivplayer-wavo"]=v0.2.0 ["rivplayer-hy-mt-runtime"]=v0.2.0)
+for model in english russian multilingual hy-mt; do published["rivplayer-model-$model"]=v0.2.0; done
 base=https://github.com/dobrianskyi/RivPlayer/releases/download
 mode=install
 folder=${XDG_CACHE_HOME:-$HOME/.cache}/rivplayer/packages
@@ -13,7 +14,7 @@ usage() {
     cat <<'HELP'
 Usage: bash install-rivplayer.sh [--prepare DIR | --offline DIR] [--core-only | --all | --model NAME ...]
 Default: RivPlayer + Mozilla. Names: english, russian, multilingual, hy-mt.
---prepare downloads selected release files and prepares model packages for offline use.
+--prepare downloads ready-to-install packages from GitHub Releases for offline use.
 --offline installs packages from a prepared directory. Offline Arch system dependencies must already be installed.
 Legacy all-in-one installations keep all four models during migration.
 HELP
@@ -65,6 +66,10 @@ if [[ $mode != prepare ]] && pacman -Ql rivplayer 2>/dev/null | grep -F '/usr/li
 fi
 if [[ $mode != offline ]]; then mkdir -p -- "$folder"; fi
 folder=$(realpath -- "$folder")
+if [[ $mode != offline ]]; then
+    exec {lock}<"$folder"
+    flock "$lock"
+fi
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 download() {
@@ -79,20 +84,37 @@ get_asset() {
         exit 1
     }
     if [[ -f "$folder/$file" ]] && echo "$sum  $folder/$file" | sha256sum --check --status; then return; fi
-    local part
-    part=$(mktemp "$folder/.download.XXXXXXXX")
-    if download "$base/$release/$file" "$part" && echo "$sum  $part" | sha256sum --check --status; then
-        mv -- "$part" "$folder/$file"
-    else
-        rm -f -- "$part"
-        echo "Downloading or verifying $file failed" >&2
+    local part="$folder/.$file.partial"
+    if ! curl -fL --retry 3 -C - --output "$part" "$base/$release/$file"; then
+        echo "Download interrupted: $file. Run the same command again to resume." >&2
         exit 1
     fi
+    if ! echo "$sum  $part" | sha256sum --check --status; then
+        rm -f -- "$part"
+        echo "Invalid download: $file. Run the same command again to retry." >&2
+        exit 1
+    fi
+    mv -- "$part" "$folder/$file"
+}
+get_hy_mt() {
+    local release=$1 file=$2 index assembled
+    local sum=702c06ed49587b24711d233a1f52a15e581aca97a7ead1ef1278bac2dd9b6942
+    if [[ -f "$folder/$file" ]] && echo "$sum  $folder/$file" | sha256sum --check --status; then return; fi
+    local parts=()
+    for index in 00 01 02 03 04; do
+        get_asset "$release" "$file.part$index"
+        parts+=("$folder/$file.part$index")
+    done
+    assembled="$folder/.$file.assembled"
+    cat -- "${parts[@]}" >"$assembled"
+    echo "$sum  $assembled" | sha256sum --check --status
+    mv -- "$assembled" "$folder/$file"
+    rm -- "${parts[@]}"
 }
 packages=()
 declare -A seen
 queue() {
-    local name=$1 version=$2 arch=$3 model=${4:-} file installed
+    local name=$1 version=$2 arch=$3 file installed
     [[ ! ${seen[$name]+yes} ]] || return 0
     seen[$name]=1
     file="$name-$version-$arch.pkg.tar.zst"
@@ -109,9 +131,8 @@ queue() {
             echo "Invalid offline package: $file" >&2
             exit 1
         }
-    elif [[ -n $model ]]; then
-        get_asset "$tag" build-model-pack.sh
-        bash "$folder/build-model-pack.sh" "$model" "$folder"
+    elif [[ $name == rivplayer-model-hy-mt ]]; then
+        get_hy_mt "${published[$name]}" "$file"
     else
         local release=${published[$name]:-$tag}
         get_asset "$release" "$file"
@@ -141,7 +162,7 @@ for model in "${models[@]}"; do
     if [[ $model == hy-mt ]]; then
         queue rivplayer-hy-mt-runtime 12823-1 x86_64
     else queue rivplayer-wavo 0.6.0-1 x86_64; fi
-    queue "rivplayer-model-$model" 1-1 any "$model"
+    queue "rivplayer-model-$model" 1-1 any
 done
 if [[ $mode == prepare ]]; then
     (cd "$folder" && sha256sum -- "${packages[@]}") >"$tmp/offline.sums"

@@ -42,9 +42,9 @@ The default installation includes the player, its offline dictionary and the sep
 | Alternative Hy-MT translation | `--model hy-mt` |
 | All four models | `--all` |
 
-Repeat `--model` to select multiple packs. The model helper uses Arch's `makepkg` (install `base-devel` first). It verifies the pinned upstream weights and notices and builds a separate local pacman package for each model. Allow disk space for temporary files when packaging large models. The player never starts these downloads. Optional features appear after restarting the player with their matching runtime and model installed.
+Repeat `--model` to select multiple packs. The installer downloads prebuilt model packages from RivPlayer’s GitHub release and verifies SHA-256. The Hy-MT package is published in five parts and reassembled automatically. Run the same command again after an interrupted download to resume. The player never starts these downloads. Optional features appear after restarting the player with their matching runtime and model installed.
 
-**Upgrading from the all-in-one Arch package.** Keep the previous RivPlayer installed and run the default installer. It verifies and reuses its model files and migrates all features in one pacman transaction. Saved subtitles, media and user preferences live outside the package.
+**Upgrading from the all-in-one Arch package.** Keep the previous RivPlayer installed and run the default installer. It selects all four release model packages and migrates all features in one pacman transaction. Saved subtitles, media and user preferences live outside the package.
 
 **Offline use.** On a connected Arch x86_64 machine prepare the desired packages, then copy the directory to a machine with the required Arch system libraries:
 
