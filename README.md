@@ -27,6 +27,22 @@ Download [install-rivplayer.sh](https://github.com/dobrianskyi/RivPlayer/release
 
 You can combine options, for example `bash install-rivplayer.sh --model english --model hy-mt`. The standard installation downloads about 111 MiB. The complete set downloads about 6.4 GiB. Downloads come from RivPlayer’s GitHub Releases. Run the same command again after a connection drop to resume. Compatible installed packages are skipped on update.
 
+### Language learning in the player
+
+**Bilingual subtitles and replay controls.** The Russian translation follows the English line. The toolbar lets you replay a phrase, mark an A–B passage and adjust playback speed.
+
+![English and Russian subtitles with frequency colors, the legend and replay controls](docs/screenshots/language-learning.png)
+
+**Offline word card.** Hovering over *powerful* shows its frequency band, its part of speech, Russian meanings and an English example.
+
+![The dictionary card for powerful in the subtitle line](docs/screenshots/word-card.png)
+
+**Frequency analysis.** The report counts English word occurrences across the subtitle track and shows each band’s share.
+
+![Frequency analyzer showing counts and percentages for the talk](docs/screenshots/frequency-analysis.png)
+
+The video in these screenshots is Julian Treasure’s talk [How to speak so that people want to listen (TED)](https://www.ted.com/talks/julian_treasure_how_to_speak_so_that_people_want_to_listen).
+
 ### Update only the player
 
 For an existing split installation, run `bash install-rivplayer.sh --core-only` from the new release to update just the player. Your installed Mozilla, Wavo, Hy-MT and model packages keep working. A change to subtitles, controls or word cards does not require downloading the models again.
@@ -80,7 +96,7 @@ The YouTube-inspired layout keeps the seek bar, volume, **CC**, settings, and fu
 
 Use **CC** to choose an embedded track or open a subtitle file. The **Subtitles** tab lists timestamped lines. Select a line to jump to it, use **Replay** to hear it again, or enable **Repeat line** to loop it. The current line is highlighted, and auto-scroll is optional.
 
-The **Time** menu offers **Show clock** and **Time remaining**. Drag the time overlay or subtitles to move them within the video. Positions are saved per file, and double-clicking an overlay resets its position. The screenshots use *Blue Hour*, a demo clip created for RivPlayer.
+The **Time** menu offers **Show clock** and **Time remaining**. Drag the time overlay or subtitles to move them within the video. Positions are saved per file, and double-clicking an overlay resets its position. The playback and library screenshots in this section use *Blue Hour*, a demo clip created for RivPlayer.
 
 RivPlayer uses the system's OpenGL and ALSA libraries for graphics and sound, with native Wayland and X11 window backends. The file chooser can use XDG Desktop Portal. Hardware decoding uses libva when a compatible driver is available.
 
