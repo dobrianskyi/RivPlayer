@@ -207,6 +207,85 @@ fn tokens(line: &str) -> Vec<Token> {
     result
 }
 
+const EXPRESSION_COLOR: Color32 = Color32::from_rgb(216, 151, 255);
+
+fn part_color(pos: &str) -> Option<Color32> {
+    match pos {
+        "noun" | "proper noun" => Some(Color32::from_rgb(64, 239, 118)),
+        "verb" => Some(Color32::from_rgb(255, 80, 83)),
+        "adjective" => Some(Color32::GOLD),
+        "phraseologicalUnit" | "proverb" => Some(EXPRESSION_COLOR),
+        _ => None,
+    }
+}
+
+fn word_card(ui: &mut egui::Ui, token: &Token, entries: Option<&[SenseEntry]>, english: &str) {
+    use super::frequency::{BANDS, words};
+    use egui::RichText;
+    let spoken: String = english
+        .chars()
+        .skip(token.start)
+        .take(token.end - token.start)
+        .collect();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(token.lemma.unwrap_or(&spoken))
+                .size(18.)
+                .strong(),
+        );
+        let multiple = words(&spoken).nth(1).is_some();
+        for (range, band) in words(&spoken) {
+            let (label, color) = BANDS[band];
+            let text = if multiple {
+                format!("{} · {label}", &spoken[range])
+            } else {
+                label.into()
+            };
+            egui::Frame::new()
+                .fill(color.gamma_multiply(0.20))
+                .corner_radius(4.)
+                .inner_margin(egui::Margin::symmetric(5, 1))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(text).color(color).size(12.));
+                });
+        }
+    });
+    if let Some(entries) = entries {
+        for entry in entries {
+            let name = if entry.pos == "phraseologicalUnit" {
+                "expression"
+            } else {
+                entry.pos
+            };
+            let color = part_color(entry.pos).unwrap_or(Color32::LIGHT_GRAY);
+            let mut job = egui::text::LayoutJob::default();
+            job.append(
+                name,
+                0.,
+                egui::TextFormat {
+                    font_id: FontId::proportional(13.),
+                    color,
+                    underline: Stroke::new(2., color),
+                    ..Default::default()
+                },
+            );
+            job.append(
+                &format!("  {}", entry.translation),
+                0.,
+                egui::TextFormat::simple(FontId::proportional(14.), Color32::WHITE),
+            );
+            ui.label(job);
+            if !entry.example.is_empty() {
+                ui.label(RichText::new(entry.example).italics());
+            }
+        }
+    } else {
+        ui.weak("No local dictionary entry");
+    }
+    ui.separator();
+    ui.weak(english);
+}
+
 pub enum Action {
     Playback(Command),
     Speed(f64),
@@ -223,9 +302,11 @@ pub fn paint(
     text: &str,
     dual: bool,
     colors: bool,
+    frequency_colors: bool,
     looping: bool,
     has_a: bool,
-    ab: bool,
+    has_b: bool,
+    playing: bool,
     rate: f64,
     variant: Option<(&str, Option<super::subtitle_translation::Engine>)>,
 ) -> Option<Action> {
@@ -243,7 +324,12 @@ pub fn paint(
         } else {
             Color32::from_gray(223)
         };
-        let galley = ui.painter().layout(line.clone(), font, color, width);
+        let galley = if english_line && frequency_colors {
+            ui.painter()
+                .layout_job(super::frequency::layout(line, font, width))
+        } else {
+            ui.painter().layout(line.clone(), font, color, width)
+        };
         let words = if english_line {
             cache.for_line(line)
         } else {
@@ -277,14 +363,9 @@ pub fn paint(
                 let senses = token.lemma.and_then(|key| DICTIONARY.entries.get(key));
                 if colors && let Some(entries) = senses {
                     let color = if token.lemma.unwrap().contains(' ') {
-                        Some(Color32::from_rgb(216, 151, 255))
+                        Some(EXPRESSION_COLOR)
                     } else {
-                        match entries[token.sense].pos {
-                            "noun" | "proper noun" => Some(Color32::from_rgb(64, 239, 118)),
-                            "verb" => Some(Color32::from_rgb(255, 80, 83)),
-                            "adjective" => Some(Color32::GOLD),
-                            _ => None,
-                        }
+                        part_color(entries[token.sense].pos)
                     };
                     if let Some(color) = color {
                         let thickness = (area.height() * 0.12).clamp(3., 5.);
@@ -308,20 +389,11 @@ pub fn paint(
                             english.clone(),
                         ));
                     }
-                    if response.hovered() {
-                        egui::Tooltip::for_widget(&response).show(|ui| {
-                            ui.strong(lemma);
-                            for entry in entries {
-                                ui.label(format!("{} · {}", entry.pos, entry.translation));
-                                if !entry.example.is_empty() {
-                                    ui.label(egui::RichText::new(entry.example).italics());
-                                }
-                            }
-                            ui.weak(&english);
-                        });
-                    }
-                } else {
-                    response.on_hover_text("No local dictionary entry");
+                }
+                if response.hovered() {
+                    egui::Tooltip::for_widget(&response).show(|ui| {
+                        word_card(ui, token, senses.map(Vec::as_slice), &english);
+                    });
                 }
             }
             offset += row.glyphs.len();
@@ -344,19 +416,35 @@ pub fn paint(
         ("›", "Next subtitle", Action::Playback(Command::Next), false),
         (
             "A",
-            "Start repeat at the beginning of this subtitle",
+            if has_a {
+                "Remove A"
+            } else {
+                "Set A at the start of this subtitle"
+            },
             Action::Playback(Command::CueStart),
             has_a,
         ),
         (
+            "",
+            if playing { "Pause playback" } else { "Play" },
+            Action::Playback(Command::PlayPause),
+            false,
+        ),
+        (
             "B",
-            if ab {
-                "Clear A–B repeat"
+            if has_b {
+                "Remove B"
             } else {
-                "End repeat at the end of this subtitle"
+                "Set B at the end of this subtitle"
             },
-            Action::Playback(if ab { Command::Reset } else { Command::CueEnd }),
-            ab,
+            Action::Playback(Command::CueEnd),
+            has_b,
+        ),
+        (
+            "×",
+            "Clear A–B repeat",
+            Action::Playback(Command::Reset),
+            false,
         ),
         (
             "−",
@@ -379,11 +467,20 @@ pub fn paint(
     ];
     let gap = 2.;
     let rate_width = 48.;
-    let variant_width = if variant.is_some() { 68. } else { 0. };
-    let button_width =
-        ((rect.width() - 8. - rate_width - variant_width - 7. * gap) / 7.).clamp(10., 26.);
-    let total_width = 7. * (button_width + gap) + rate_width + variant_width;
+    let variant_width = if variant.is_some() || text.is_empty() {
+        68.
+    } else {
+        0.
+    };
+    let compact_buttons = (controls.len() - 1) as f32;
+    let button_width = ((rect.width() - 8. - rate_width - variant_width - compact_buttons * gap)
+        / compact_buttons)
+        .clamp(10., 26.);
+    let total_width = compact_buttons * (button_width + gap) + rate_width + variant_width;
     let mut left = rect.center().x - total_width / 2.;
+    if frequency_colors {
+        y = super::frequency::paint_legend(ui, rect, y - 2.);
+    }
     let panel_y = (y - 28.).max(rect.top());
     for (label, hint, selection, on) in controls {
         let width = if label == rate_label {
@@ -393,26 +490,41 @@ pub fn paint(
         };
         let area = Rect::from_min_size(pos2(left, panel_y), vec2(width, 23.));
         left += width + gap;
+        let enabled = match selection {
+            Action::Playback(Command::Reset) => has_a || has_b,
+            Action::Playback(Command::CueStart) => has_a || !text.is_empty(),
+            Action::Playback(Command::CueEnd) => has_b || !text.is_empty(),
+            _ => true,
+        };
         let response = ui.interact(
             area,
-            ui.scope_id().with(("study-action", hint)),
-            Sense::click(),
+            ui.scope_id().with(("study-action", label)),
+            if enabled {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
         );
         ui.painter()
             .rect_filled(area, 3., Color32::from_black_alpha(210));
-        let ink = if on {
+        let ink = if !enabled {
+            Color32::GRAY
+        } else if on {
             Color32::LIGHT_BLUE
         } else {
             Color32::WHITE
         };
-        if matches!(selection, Action::Playback(Command::CueLoop)) {
-            super::controls::draw_scaled(
-                ui.painter(),
-                area.center(),
-                super::controls::Icon::Replay,
-                ink,
-                0.72,
-            );
+        let icon = match selection {
+            Action::Playback(Command::CueLoop) => Some(super::controls::Icon::Replay),
+            Action::Playback(Command::PlayPause) => Some(if playing {
+                super::controls::Icon::Pause
+            } else {
+                super::controls::Icon::Play
+            }),
+            _ => None,
+        };
+        if let Some(icon) = icon {
+            super::controls::draw_scaled(ui.painter(), area.center(), icon, ink, 0.72);
         } else {
             ui.painter().text(
                 area.center(),
@@ -422,7 +534,7 @@ pub fn paint(
                 ink,
             );
         }
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, hint));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, hint));
         if response.on_hover_text(hint).clicked() {
             action = Some(selection);
         }

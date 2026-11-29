@@ -15,7 +15,7 @@ use eframe::egui;
 use rivplayer::engine::Cue;
 use serde_json::{Value, json};
 
-const MODEL: &str = "Hy-MT3-7B-Q4_K_M.gguf";
+pub(super) const MODEL: &str = "Hy-MT3-7B-Q4_K_M.gguf";
 const IO_POLL: Duration = Duration::from_millis(250);
 const HEARTBEAT: Duration = Duration::from_secs(5);
 const WATCHDOG: Duration = Duration::from_secs(30);
@@ -64,7 +64,10 @@ pub fn choose(button: egui::Response, source: &str) -> Option<Language> {
             default.name()
         ))
         .context_menu(|ui| {
-            for target in Language::CHOICES {
+            for target in Language::CHOICES
+                .into_iter()
+                .filter(|&target| super::components::LOCAL.engine(target).is_some())
+            {
                 if ui
                     .button(format!("Translate to {}", target.name()))
                     .clicked()
@@ -145,6 +148,8 @@ impl Prompt {
 }
 
 pub struct View {
+    video: PathBuf,
+    engine: Engine,
     id: u64,
     pub source: String,
     pub target: Language,
@@ -176,21 +181,38 @@ impl Translator {
     pub fn request(
         &mut self,
         ctx: &egui::Context,
+        video: &Path,
+        db: &super::library::Library,
         source: String,
         surface: Surface,
         target: Language,
     ) {
-        let engine = if target == Language::German {
-            Engine::HyMt
-        } else {
-            Engine::Mozilla
+        let Some(engine) = super::components::LOCAL.engine(target) else {
+            return;
         };
-        self.request_with(ctx, source, surface, target, engine);
+        if let Some(result) =
+            super::translation_files::lookup(video, db, engine, target, &source).transpose()
+        {
+            self.serial = self.serial.wrapping_add(1);
+            self.view = Some(View {
+                id: self.serial,
+                video: video.into(),
+                engine,
+                source,
+                target,
+                surface,
+                result: Some(result.map_err(|err| format!("{err:#}"))),
+            });
+            ctx.request_repaint();
+        } else {
+            self.request_with(ctx, video, source, surface, target, engine);
+        }
     }
 
     pub fn request_with(
         &mut self,
         ctx: &egui::Context,
+        video: &Path,
         source: String,
         surface: Surface,
         target: Language,
@@ -200,6 +222,8 @@ impl Translator {
         let id = self.serial;
         self.view = Some(View {
             id,
+            video: video.into(),
+            engine,
             source: source.clone(),
             target,
             surface,
@@ -255,7 +279,17 @@ impl Translator {
         *worker.heartbeat.lock().unwrap() = Some(Instant::now());
         for (id, result) in worker.responses.try_iter() {
             if let Some(view) = self.view.as_mut().filter(|view| view.id == id) {
-                view.result = Some(result);
+                view.result = Some(result.and_then(|text| {
+                    super::translation_files::save(
+                        &view.video,
+                        view.engine,
+                        view.target,
+                        &view.source,
+                        &text,
+                    )
+                    .map_err(|err| format!("{err:#}"))?;
+                    Ok(text)
+                }));
             }
         }
         if worker.thread.is_finished() {
@@ -692,17 +726,21 @@ impl TrackTranslation {
             match &view.result {
                 None => return Ok(None),
                 Some(Err(error)) => bail!("Subtitle {} · {error}", index + 1),
-                Some(Ok(text)) => {
-                    let value = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                    db.save_translation(self.engine, target, source, &value)?;
-                    value
-                }
+                Some(Ok(text)) => text.split_whitespace().collect::<Vec<_>>().join(" "),
             }
-        } else if let Some(value) = db.translation(self.engine, target, source)? {
+        } else if let Some(value) =
+            super::translation_files::lookup(video, db, self.engine, target, source)?
+        {
             value
         } else {
-            self.translator
-                .request_with(ctx, source.clone(), Surface::Video, target, self.engine);
+            self.translator.request_with(
+                ctx,
+                video,
+                source.clone(),
+                Surface::Video,
+                target,
+                self.engine,
+            );
             return Ok(None);
         };
         if en.is_empty() {
@@ -750,7 +788,7 @@ mod track_tests {
         let ctx = egui::Context::default();
         let db = Library::temporary()?;
         for (en, ru) in [("First.", "Первое."), ("Second.", "Второе.")] {
-            db.save_translation(Engine::HyMt, Language::Russian, en, ru)?;
+            super::super::translation_files::save(&video, Engine::HyMt, Language::Russian, en, ru)?;
         }
         let open = || TrackTranslation::new(&video, &cues, original.clone(), Engine::HyMt);
         let mut job = open()?;

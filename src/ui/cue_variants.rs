@@ -69,6 +69,18 @@ pub struct Variants {
 }
 
 impl Variants {
+    pub fn retain_current_cue(&mut self, current: Option<&CueKey>) {
+        self.selected.retain(|key, _| Some(key) == current);
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|(key, _)| Some(key) != current)
+        {
+            self.pending = None;
+            self.translator.clear();
+        }
+    }
+
     pub fn track_finished(&mut self, baseline: Engine) {
         self.selected.retain(|_, (engine, _)| *engine != baseline);
         if self
@@ -119,9 +131,35 @@ impl Variants {
         )
     }
 
+    pub fn can_switch(&self, cue: &Toggle) -> bool {
+        if self.selected(&cue.key).is_some() {
+            return true;
+        }
+        super::components::LOCAL.translates(self.next_engine(cue))
+    }
+
+    fn next_engine(&self, cue: &Toggle) -> Engine {
+        let current = self
+            .selected
+            .get(&cue.key)
+            .map(|(engine, _)| *engine)
+            .or(cue.baseline.filter(|_| cue.has_russian));
+        current.map_or(
+            if cue.has_russian {
+                Engine::HyMt
+            } else {
+                super::components::LOCAL
+                    .engine(Language::Russian)
+                    .unwrap_or(Engine::Mozilla)
+            },
+            Engine::other,
+        )
+    }
+
     pub fn toggle(
         &mut self,
         ctx: &egui::Context,
+        video: &Path,
         db: &Library,
         cue: Toggle,
         sidecar: Option<&Path>,
@@ -134,27 +172,26 @@ impl Variants {
         if cue.has_russian && self.selected.remove(&cue.key).is_some() {
             return Ok(());
         }
-        let current = self
-            .selected
-            .get(&cue.key)
-            .map(|(engine, _)| *engine)
-            .or(cue.baseline.filter(|_| cue.has_russian));
-        let next = current.map_or(
-            if cue.has_russian {
-                Engine::HyMt
-            } else {
-                Engine::Mozilla
-            },
-            Engine::other,
-        );
-        if let Some(text) = db.translation(next, Language::Russian, &cue.key.english)? {
+        let next = self.next_engine(&cue);
+        if let Some(text) =
+            super::translation_files::lookup(video, db, next, Language::Russian, &cue.key.english)?
+        {
             self.selected.insert(cue.key, (next, text));
         } else if let Some(text) = sidecar.and_then(|p| exported_translation(p, next, &cue.key)) {
-            db.save_translation(next, Language::Russian, &cue.key.english, &text)?;
+            super::translation_files::save(
+                video,
+                next,
+                Language::Russian,
+                &cue.key.english,
+                &text,
+            )?;
             self.selected.insert(cue.key, (next, text));
+        } else if !super::components::LOCAL.translates(next) {
+            self.selected.remove(&cue.key);
         } else {
             self.translator.request_with(
                 ctx,
+                video,
                 cue.key.english.clone(),
                 Surface::Video,
                 Language::Russian,
@@ -165,7 +202,7 @@ impl Variants {
         Ok(())
     }
 
-    pub fn poll(&mut self, ctx: &egui::Context, db: &Library) -> Result<()> {
+    pub fn poll(&mut self, ctx: &egui::Context) -> Result<()> {
         self.translator.poll(ctx);
         let Some(result) = self
             .translator
@@ -183,8 +220,8 @@ impl Variants {
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        self.selected.insert(key.clone(), (engine, text.clone()));
-        db.save_translation(engine, Language::Russian, &key.english, &text)
+        self.selected.insert(key, (engine, text));
+        Ok(())
     }
 }
 
@@ -204,7 +241,38 @@ mod tests {
     }
 
     #[test]
+    fn revisiting_a_cue_requires_an_explicit_switch_even_with_a_cached_translation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let video = dir.path().join("movie.mp4");
+        let db = Library::temporary()?;
+        let ctx = egui::Context::default();
+        super::super::translation_files::save(
+            &video,
+            Engine::HyMt,
+            Language::Russian,
+            "One.",
+            "Один.",
+        )?;
+        let mut variants = Variants::default();
+        for next in [Some(cue(5.).key), None] {
+            variants.toggle(&ctx, &video, &db, cue(1.), None)?;
+            variants.retain_current_cue(Some(&cue(1.).key));
+            assert_eq!(variants.selected(&cue(1.).key), Some("Один."));
+            variants.retain_current_cue(next.as_ref());
+            variants.retain_current_cue(Some(&cue(1.).key));
+            assert_eq!(variants.selected(&cue(1.).key), None);
+            assert_eq!(variants.button(&cue(1.)).0, "Mozilla");
+        }
+        variants.pending = Some((cue(1.).key, Engine::HyMt));
+        variants.retain_current_cue(Some(&cue(5.).key));
+        assert!(variants.pending.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn pending_translation_replaces_only_its_cue_until_cancelled() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let video = dir.path().join("movie.mp4");
         let db = Library::temporary()?;
         let mut variants = Variants {
             pending: Some((cue(1.).key, Engine::HyMt)),
@@ -212,7 +280,7 @@ mod tests {
         };
         assert_eq!(variants.selected(&cue(1.).key), Some("Перевод Hy-MT…"));
         assert!(variants.selected(&cue(5.).key).is_none());
-        variants.toggle(&egui::Context::default(), &db, cue(1.), None)?;
+        variants.toggle(&egui::Context::default(), &video, &db, cue(1.), None)?;
         assert!(variants.selected(&cue(1.).key).is_none());
         assert_eq!(variants.button(&cue(1.)).0, "Mozilla");
         Ok(())
@@ -224,17 +292,19 @@ mod tests {
         let base = temp.path().join("movie.mozilla.en-ru.srt");
         let alt = temp.path().join("movie.hy-mt.en-ru-2.srt");
         std::fs::write(&alt, "1\n00:00:01,000 --> 00:00:02,000\nOne.\nОдин.\n")?;
+        let dir = tempfile::tempdir()?;
+        let video = dir.path().join("movie.mp4");
         let db = Library::temporary()?;
         let mut variants = Variants::default();
         let ctx = egui::Context::default();
-        variants.toggle(&ctx, &db, cue(1.), Some(&base))?;
+        variants.toggle(&ctx, &video, &db, cue(1.), Some(&base))?;
         assert_eq!(variants.button(&cue(1.)).0, "Hy-MT");
         assert_eq!(variants.selected(&cue(1.).key), Some("Один."));
         assert_eq!(variants.selected(&cue(5.).key), None);
-        variants.toggle(&ctx, &db, cue(1.), Some(&base))?;
+        variants.toggle(&ctx, &video, &db, cue(1.), Some(&base))?;
         assert_eq!(variants.button(&cue(1.)).0, "Mozilla");
         assert_eq!(variants.selected(&cue(1.).key), None);
-        variants.toggle(&ctx, &db, cue(1.), None)?;
+        variants.toggle(&ctx, &video, &db, cue(1.), None)?;
         assert_eq!(variants.selected(&cue(1.).key), Some("Один."));
         assert!(variants.pending.is_none());
         Ok(())

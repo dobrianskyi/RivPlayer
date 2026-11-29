@@ -1,7 +1,9 @@
+mod components;
 mod controls;
 mod cue_variants;
 mod dialogs;
 mod file_manager;
+mod frequency;
 mod layout;
 mod learning;
 mod library;
@@ -18,6 +20,7 @@ mod subtitle_generation;
 mod subtitle_optimization;
 mod subtitle_translation;
 mod translation_checkpoint;
+mod translation_files;
 mod video;
 
 use std::{
@@ -168,6 +171,7 @@ enum Menu {
     Subtitles,
     SubtitleLanguage,
     Study,
+    Frequency,
 }
 
 #[derive(Clone, Copy)]
@@ -195,6 +199,9 @@ enum RowAction {
     StudyMode,
     Dual,
     Grammar,
+    FrequencyColors,
+    AnalyzeFrequency,
+    FrequencyInfo(Color32),
     KeepStudyControls,
     TranslateTrack(TranslationEngine),
     VoiceBoost,
@@ -290,6 +297,7 @@ struct App {
     translator: Translator,
     variants: cue_variants::Variants,
     caption_words: study::CaptionWords,
+    frequency_report: Option<[usize; 6]>,
     track_translation: Option<subtitle_translation::TrackTranslation>,
     requested_audio: Option<PathBuf>,
     subtitle_job: Option<subtitle_generation::Job>,
@@ -418,6 +426,7 @@ impl App {
             translator: Translator::default(),
             variants: Default::default(),
             caption_words: Default::default(),
+            frequency_report: None,
             track_translation: None,
             requested_audio: None,
             subtitle_job: None,
@@ -1059,6 +1068,8 @@ impl App {
         }
         let position = self.player.position();
         let position = match command {
+            Learn::CueStart if self.learning.media.a.is_some() => position,
+            Learn::CueEnd if self.learning.media.b.is_some() => position,
             Learn::CueStart | Learn::CueEnd => {
                 let cues = self.player.cues(self.selected_caption);
                 let Some(cue) = active_cue(cues, position).and_then(|i| cues.get(i)) else {
@@ -1077,9 +1088,12 @@ impl App {
                 let cues = self.player.cues(self.selected_caption);
                 if self.player.has_text_cues(self.selected_caption)
                     && let Some(cue) = cues.get(index)
+                    && let Some(video) = &self.path
                 {
                     self.translator.request(
                         ctx,
+                        video,
+                        &self.sidebar.db,
                         cue.text.clone(),
                         TranslationSurface::Sidebar,
                         target,
@@ -1129,7 +1143,37 @@ impl App {
                 self.sync_repeat();
                 self.save_media_preferences();
             }
-            Learn::Start | Learn::CueStart => {
+            Learn::CueStart | Learn::CueEnd => {
+                let start = matches!(command, Learn::CueStart);
+                if self.learning.toggle_cue_mark(start, position) {
+                    self.sync_repeat();
+                    if let Some(range) = self.learning.range() {
+                        self.seek_to(range.start);
+                        if !self.player.is_playing() {
+                            self.toggle_playback();
+                        }
+                    }
+                    self.save_media_preferences();
+                } else {
+                    self.player.notice = Some("Choose A before B".into());
+                }
+            }
+            Learn::PlayPause => {
+                if !self.learning.ab
+                    && let Some(range) = self.learning.range()
+                {
+                    self.learning.ab = true;
+                    self.learning.cue_loop = None;
+                    self.sync_repeat();
+                    self.seek_to(range.start);
+                    if !self.player.is_playing() {
+                        self.toggle_playback();
+                    }
+                } else {
+                    self.toggle_playback();
+                }
+            }
+            Learn::Start => {
                 self.learning.media.a = Some(position);
                 if self.learning.range().is_none() {
                     self.learning.media.b = None;
@@ -1139,7 +1183,7 @@ impl App {
                 self.sync_repeat();
                 self.save_media_preferences();
             }
-            Learn::End | Learn::CueEnd => {
+            Learn::End => {
                 if let Some(range) = self
                     .learning
                     .media
@@ -1786,6 +1830,7 @@ impl App {
                     WHITE,
                 );
             }
+            self.variants.retain_current_cue(None);
             return;
         }
         self.bitmap_captions = None;
@@ -1808,30 +1853,34 @@ impl App {
             };
             let until = cues.partition_point(|cue| cue.start <= time);
             let mut active = Vec::new();
+            let mut toggle_line = 0;
             for (index, cue) in cues[..until]
                 .iter()
                 .enumerate()
                 .filter(|(_, cue)| cue.end > time)
             {
                 let (english, russian) = study::lines(&cue.text);
+                active.push(cue.text.clone());
                 if english.is_empty() {
-                    active.push(cue.text.clone());
                     continue;
                 }
                 let key = cue_variants::CueKey {
                     start: cue.start.to_bits(),
                     english,
                 };
-                active.push(
-                    self.variants
-                        .selected(&key)
-                        .map_or_else(|| cue.text.clone(), |ru| format!("{}\n{ru}", key.english)),
-                );
+                toggle_line = active.len() - 1;
                 toggle = Some(cue_variants::Toggle {
                     key,
                     baseline: job.map_or(track_engine, |j| j.translated_engine(index)),
                     has_russian: !russian.is_empty(),
                 });
+            }
+            self.variants
+                .retain_current_cue(toggle.as_ref().map(|cue| &cue.key));
+            if let Some(cue) = &toggle
+                && let Some(ru) = self.variants.selected(&cue.key)
+            {
+                active[toggle_line] = format!("{}\n{ru}", cue.key.english);
             }
             if active.is_empty() {
                 self.player.caption_at(time)
@@ -1839,10 +1888,18 @@ impl App {
                 Some(active.join("\n"))
             }
         } else {
+            self.variants.retain_current_cue(None);
             self.player.caption_at(time)
         };
-        let Some(text) = text else {
-            return;
+        let text = match text {
+            Some(text) => text,
+            None if self.learning.media.study
+                && self.playback.captions
+                && (self.learning.media.a.is_some() || self.learning.media.b.is_some()) =>
+            {
+                String::new()
+            }
+            None => return,
         };
         let size = (rect.height() * 0.048).clamp(16.0, 40.0) * scale;
         if self.learning.media.study {
@@ -1855,20 +1912,26 @@ impl App {
                 &text,
                 self.playback.dual,
                 self.playback.grammar,
+                self.learning.media.frequency_colors,
                 self.learning.cue_loop.is_some(),
                 self.learning.media.a.is_some(),
-                self.learning.ab,
+                self.learning.media.b.is_some(),
+                self.player.is_playing() && (self.learning.ab || self.learning.range().is_none()),
                 self.player.rate(),
-                toggle.as_ref().map(|cue| self.variants.button(cue)),
+                toggle
+                    .as_ref()
+                    .filter(|cue| self.variants.can_switch(cue))
+                    .map(|cue| self.variants.button(cue)),
             ) {
                 match action {
                     study::Action::Playback(command) => self.learning_action(ui.ctx(), command),
                     study::Action::ToggleTranslation => {
-                        if let Some(cue) = toggle {
+                        if let (Some(cue), Some(video)) = (toggle, self.path.clone()) {
                             self.playback.dual = true;
                             self.save_playback_preferences();
                             if let Err(error) = self.variants.toggle(
                                 ui.ctx(),
+                                &video,
                                 &self.sidebar.db,
                                 cue,
                                 self.player.sidecar_path(),
@@ -1964,7 +2027,11 @@ impl App {
             p.galley(place.min, layout, color);
             y = place.bottom() + line_spacing;
         }
-        if !self.playback.translation_enabled {
+        if !self.playback.translation_enabled
+            || components::LOCAL
+                .engine(subtitle_translation::Language::Russian)
+                .is_none()
+        {
             return;
         }
         let icon_x = if placed.right() + 26.0 <= rect.right() - 4.0 {
@@ -1992,12 +2059,20 @@ impl App {
             },
             0.74,
         );
-        if let Some(target) = subtitle_translation::choose(response, &text) {
+        if let Some(target) = subtitle_translation::choose(response, &text)
+            && let Some(video) = self.path.clone()
+        {
             if self.player.is_playing() {
                 self.toggle_playback();
             }
-            self.translator
-                .request(ui.ctx(), text, TranslationSurface::Video, target);
+            self.translator.request(
+                ui.ctx(),
+                &video,
+                &self.sidebar.db,
+                text,
+                TranslationSurface::Video,
+                target,
+            );
         }
     }
 
@@ -2146,7 +2221,7 @@ impl App {
                     "×",
                     "Clear A–B (Shift+R)",
                     false,
-                    self.learning.media.a.is_some(),
+                    self.learning.media.a.is_some() || self.learning.media.b.is_some(),
                     Learn::Reset,
                 ),
             ]
@@ -2281,7 +2356,10 @@ impl App {
             self.menu = self
                 .menu
                 .is_none_or(|menu| {
-                    matches!(menu, Menu::Study | Menu::Subtitles | Menu::SubtitleLanguage)
+                    matches!(
+                        menu,
+                        Menu::Study | Menu::Frequency | Menu::Subtitles | Menu::SubtitleLanguage
+                    )
                 })
                 .then_some(Menu::Settings);
         }
@@ -2366,7 +2444,7 @@ impl App {
     }
 
     fn settings(&mut self, ctx: &egui::Context, player_rect: Rect, menu: Menu) {
-        if matches!(menu, Menu::Subtitles | Menu::Study)
+        if matches!(menu, Menu::Subtitles | Menu::Study | Menu::Frequency)
             && matches!(self.selected_caption, Captions::Track(_))
         {
             self.player.read_transcript();
@@ -2586,7 +2664,10 @@ impl App {
                             RowAction::CancelSubtitles,
                         ));
                     }
-                } else if !self.subtitle_work_pending() && self.subtitle_track().is_some() {
+                } else if !self.subtitle_work_pending()
+                    && components::LOCAL.any_speech()
+                    && self.subtitle_track().is_some()
+                {
                     rows.push(Row::page(
                         "Generate subtitles…",
                         String::new(),
@@ -2614,13 +2695,20 @@ impl App {
                         RowAction::Grammar,
                     ),
                 ];
+                if self.learning.media.study {
+                    rows.push(Row::page(
+                        "Frequency analyzer",
+                        String::new(),
+                        Menu::Frequency,
+                    ));
+                }
                 if let Some(job) = &self.track_translation {
                     rows.push(Row::choice(
                         job.progress(),
                         false,
                         RowAction::TranslateTrack(job.engine),
                     ));
-                    if job.paused {
+                    if job.paused && components::LOCAL.translates(job.engine.other()) {
                         let other = job.engine.other();
                         rows.push(Row::choice(
                             format!("Translate track with {}…", other.name()),
@@ -2643,7 +2731,59 @@ impl App {
                         RowAction::TranslateTrack(TranslationEngine::HyMt),
                     ));
                 }
+                rows.retain(|row| !matches!(row.action, RowAction::TranslateTrack(engine) if !components::LOCAL.translates(engine)));
                 ("Language learning", rows)
+            }
+            Menu::Frequency => {
+                let mut rows = vec![
+                    Row::toggle(
+                        "Color English words",
+                        self.learning.media.frequency_colors,
+                        RowAction::FrequencyColors,
+                    ),
+                    Row::choice(
+                        "Analyze all subtitles".into(),
+                        false,
+                        RowAction::AnalyzeFrequency,
+                    ),
+                ];
+                let total = self
+                    .frequency_report
+                    .map(|counts| counts.iter().sum::<usize>());
+                for (i, (label, color)) in frequency::BANDS.iter().enumerate() {
+                    let value = self
+                        .frequency_report
+                        .map(|counts| {
+                            let n = counts[i];
+                            let percent = 100. * n as f64 / total.unwrap_or(0).max(1) as f64;
+                            format!("{n} · {percent:.1}%")
+                        })
+                        .unwrap_or_default();
+                    rows.push(Row {
+                        label: (*label).into(),
+                        value,
+                        action: RowAction::FrequencyInfo(*color),
+                        active: false,
+                    });
+                }
+                if let Some(counts) = self.frequency_report {
+                    rows.push(Row::choice(
+                        format!("{} word occurrences", counts.iter().sum::<usize>()),
+                        false,
+                        RowAction::FrequencyInfo(WHITE),
+                    ));
+                    rows.push(Row::choice(
+                        "Estimated level by vocabulary".into(),
+                        false,
+                        RowAction::FrequencyInfo(WHITE),
+                    ));
+                    rows.push(Row::choice(
+                        frequency::estimate(&counts).into(),
+                        false,
+                        RowAction::FrequencyInfo(WHITE),
+                    ));
+                }
+                ("Frequency analyzer", rows)
             }
             Menu::SubtitleLanguage => {
                 let mut rows = Vec::new();
@@ -2655,6 +2795,9 @@ impl App {
                         subtitle_generation::Model::ParakeetUltra,
                     ),
                 ] {
+                    if !components::LOCAL.generates(model) {
+                        continue;
+                    }
                     rows.push(Row::choice(
                         language.into(),
                         false,
@@ -2704,6 +2847,8 @@ impl App {
                         if resp.clicked() {
                             action = Some(RowAction::Menu(if menu == Menu::SubtitleLanguage {
                                 Menu::Subtitles
+                            } else if menu == Menu::Frequency {
+                                Menu::Study
                             } else {
                                 Menu::Settings
                             }));
@@ -2730,8 +2875,10 @@ impl App {
                         .max_height(list_rect.height())
                         .show(ui, |ui| {
                             for row in rows {
-                                let interactive =
-                                    !matches!(row.action, RowAction::ActiveExternalAudio);
+                                let interactive = !matches!(
+                                    row.action,
+                                    RowAction::ActiveExternalAudio | RowAction::FrequencyInfo(_)
+                                );
                                 let sense = if interactive {
                                     Sense::click()
                                 } else {
@@ -2775,7 +2922,11 @@ impl App {
                                 let mut label = egui::text::LayoutJob::simple_singleline(
                                     row.label,
                                     FontId::proportional(14.0),
-                                    WHITE,
+                                    if let RowAction::FrequencyInfo(color) = row.action {
+                                        color
+                                    } else {
+                                        WHITE
+                                    },
                                 );
                                 let mut value = egui::text::LayoutJob::simple_singleline(
                                     row.value,
@@ -2818,7 +2969,30 @@ impl App {
         if let Some(selected) = action {
             self.menu = None;
             match selected {
-                RowAction::Menu(page) => self.menu = Some(page),
+                RowAction::Menu(page) => {
+                    if page == Menu::Frequency {
+                        self.frequency_report = None;
+                    }
+                    self.menu = Some(page);
+                }
+                RowAction::FrequencyInfo(_) => {}
+                RowAction::FrequencyColors => {
+                    self.learning.media.frequency_colors = !self.learning.media.frequency_colors;
+                    self.save_media_preferences();
+                    self.menu = Some(Menu::Frequency);
+                }
+                RowAction::AnalyzeFrequency => {
+                    let cues = self
+                        .track_translation
+                        .as_ref()
+                        .filter(|job| job.show_generated_track())
+                        .map_or_else(
+                            || self.player.cues(self.selected_caption),
+                            |job| job.display.as_slice(),
+                        );
+                    self.frequency_report = Some(frequency::count(cues));
+                    self.menu = Some(Menu::Frequency);
+                }
                 RowAction::KeepStudyControls => {
                     self.playback.keep_study_controls = !self.playback.keep_study_controls;
                     self.save_playback_preferences();
@@ -3169,7 +3343,7 @@ impl eframe::App for App {
         self.update_external_audio();
         self.poll_subtitle_job();
         self.translator.poll(ctx);
-        if let Err(error) = self.variants.poll(ctx, &self.sidebar.db) {
+        if let Err(error) = self.variants.poll(ctx) {
             self.player.notice = Some(format!("Subtitle variant · {error:#}"));
         }
         if self.learning.media.study {
@@ -3291,9 +3465,11 @@ impl eframe::App for App {
                             .map(|job| job.display.as_slice()),
                         self.playback.follow,
                         can_edit_captions,
-                        self.playback
-                            .translation_enabled
-                            .then_some(&self.translator),
+                        (self.playback.translation_enabled
+                            && components::LOCAL
+                                .engine(subtitle_translation::Language::Russian)
+                                .is_some())
+                        .then_some(&self.translator),
                     )
                 },
             ) {

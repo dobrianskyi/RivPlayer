@@ -23,6 +23,7 @@ pub enum Command {
     CueLoop,
     CueStart,
     CueEnd,
+    PlayPause,
     RepeatLine(usize),
     Start,
     End,
@@ -49,6 +50,33 @@ impl Learning {
 
     pub fn range(&self) -> Option<Repeat> {
         Repeat::new(self.media.a?, self.media.b?)
+    }
+
+    /// Toggle one cue boundary while keeping the opposite boundary available for editing.
+    pub fn toggle_cue_mark(&mut self, start: bool, position: f64) -> bool {
+        let (mark, other) = if start {
+            (&mut self.media.a, self.media.b)
+        } else {
+            (&mut self.media.b, self.media.a)
+        };
+        if mark.is_some() {
+            *mark = None;
+        } else {
+            if let Some(other) = other {
+                let (a, b) = if start {
+                    (position, other)
+                } else {
+                    (other, position)
+                };
+                if Repeat::new(a, b).is_none() {
+                    return false;
+                }
+            }
+            *mark = Some(position);
+        }
+        self.cue_loop = None;
+        self.ab = self.range().is_some();
+        true
     }
 
     pub fn select_row(&mut self, index: usize) {
@@ -437,4 +465,21 @@ pub fn repeat_button(
         colour,
     );
     response.clicked()
+}
+
+#[test]
+fn study_marks_can_be_replaced_independently() {
+    let mut learning = Learning::default();
+    assert!(learning.toggle_cue_mark(true, 3.));
+    assert!(learning.toggle_cue_mark(false, 9.));
+    assert!(learning.ab);
+    assert!(learning.toggle_cue_mark(true, 5.));
+    assert_eq!((learning.media.a, learning.media.b), (None, Some(9.)));
+    assert!(!learning.ab);
+    assert!(!learning.toggle_cue_mark(true, 10.));
+    assert!(learning.toggle_cue_mark(true, 1.));
+    assert!(learning.toggle_cue_mark(false, 4.));
+    assert_eq!((learning.media.a, learning.media.b), (Some(1.), None));
+    assert!(learning.toggle_cue_mark(false, 8.));
+    assert!(learning.ab);
 }

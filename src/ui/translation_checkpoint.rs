@@ -20,8 +20,11 @@ pub struct Checkpoint {
     _lock: File,
 }
 
-fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().context("Missing subtitle directory")?;
+pub(super) fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let mut temp = NamedTempFile::new_in(parent)?;
     temp.write_all(bytes)?;
     temp.as_file().sync_all()?;

@@ -26,21 +26,34 @@ The **Time** menu offers **Show clock** and **Time remaining**. Drag the time ov
 
 ## Download
 
-[GitHub Releases](https://github.com/dobrianskyi/RivPlayer/releases) provides Arch Linux packages and Linux x86_64 archives. Packages built with the current script bundle the subtitle generator and models.
-
-**Arch Linux**
+Download **install-rivplayer.sh** from the [latest GitHub release](https://github.com/dobrianskyi/RivPlayer/releases/latest). On Arch Linux x86_64, run it as your regular user:
 
 ```sh
-sudo pacman -U ./rivplayer-0.1.0-1-x86_64.pkg.tar.zst
+bash install-rivplayer.sh
 ```
 
-**Linux x86_64 archive**
+The default installation includes the player, its offline dictionary and the separate Mozilla translation pack. Use `--core-only` for playback and dictionary cards alone. Packages have independent versions. The installer skips compatible installed components and calls pacman once for the remaining packages.
+
+| Optional capability | Installer option |
+|---|---|
+| English speech recognition | `--model english` |
+| Russian speech recognition | `--model russian` |
+| Multilingual speech recognition | `--model multilingual` |
+| Alternative Hy-MT translation | `--model hy-mt` |
+| All four models | `--all` |
+
+Repeat `--model` to select multiple packs. The model helper uses Arch's `makepkg` (install `base-devel` first). It verifies the pinned upstream weights and notices and builds a separate local pacman package for each model. Allow disk space for temporary files when packaging large models. The player never starts these downloads. Optional features appear after restarting the player with their matching runtime and model installed.
+
+**Upgrading from the all-in-one Arch package.** Keep the previous RivPlayer installed and run the default installer. It verifies and reuses its model files and migrates all features in one pacman transaction. Saved subtitles, media and user preferences live outside the package.
+
+**Offline use.** On a connected Arch x86_64 machine prepare the desired packages, then copy the directory to a machine with the required Arch system libraries:
 
 ```sh
-tar -xzf rivplayer-0.1.0-portable-linux-x86_64.tar.gz
-cd rivplayer-0.1.0-portable-linux-x86_64
-./rivplayer "/path/to/video.mp4"
+bash install-rivplayer.sh --prepare ./rivplayer-kit --all
+bash ./rivplayer-kit/install-rivplayer.sh --offline ./rivplayer-kit
 ```
+
+**Linux x86_64 core archive.** Extract the `portable-core-linux-x86_64.tar.gz` release asset and run the enclosed `rivplayer`. The archive includes the player and dictionary. Arch users can add engines and models with the installer above.
 
 RivPlayer uses the system's OpenGL and ALSA libraries for graphics and sound, with native Wayland and X11 window backends. The file chooser can use XDG Desktop Portal. Hardware decoding uses libva when a compatible driver is available.
 
@@ -66,7 +79,7 @@ cargo build --release --locked
 ./scripts/package-arch.sh --install
 ```
 
-The packaging script takes the executable from `target/release/rivplayer` and writes the Arch Linux package to `dist/`. Use `--portable` to create a relocatable archive with the player, the `wavo` and `llama-server` executables, and all four model files. Packaging downloads and verifies the upstream binaries and about 6.9 GB of model weights, then reuses the local copies. Both package formats include the models and executables for offline subtitle generation and translation. The translator uses the system OpenSSL 3 runtime. The Arch package registers RivPlayer in the application menu and in **Open With** for supported video types.
+Packages go to `dist/arch/`. The default `--player` mode builds only the player. Use `--engines` for the three runtime packages or `--all` for a complete offline package set. `--install` preserves the legacy installation's components. `--portable-core` creates a small Linux archive; `--portable` builds a full archive locally. For a player-only release, publish the new player, portable core, installer, model helper and checksums. Keep each unchanged component's original release tag in the installer. Bump the individual pack version when its contents change.
 
 ## Playback and library
 
@@ -155,9 +168,8 @@ Dependency licenses and source links are in the [third-party notices](docs/THIRD
 
 Open **Language learning** beside **CC** to enable study captions. With a text
 track selected, **Translate track locally · Mozilla** creates a bilingual SRT
-using the bundled Firefox Bergamot engine. Its English–Russian models and
-JavaScript runtime ship alongside RivPlayer. **Translate track with Hy-MT…**
-translates the entire track with the bundled Hy-MT3 model instead.
+using the Mozilla pack. Its English–Russian models and JavaScript runtime run locally. **Translate track with Hy-MT…**
+translates the entire track with the optional Hy-MT3 pack instead.
 
 Each engine saves its own file beside the video (`video.mozilla.en-ru.srt` or
 `video.hy-mt.en-ru.srt`). Progress is saved after every cue. To resume after
@@ -177,12 +189,25 @@ The colored model button above the subtitles switches the Russian line for the
 current cue. Teal identifies Mozilla and purple identifies Hy-MT. A saved
 alternative opens immediately. On first use the Russian line shows translation progress
 until the requested engine returns its result. Click again to
-restore the original version. RivPlayer caches the result for later playback.
+restore the original version. Leaving the cue also restores the track’s translation
+when you return. RivPlayer saves phrase translations beside the video in
+`movie.mp4.translations.json`, grouped by engine and target language. Copy this
+file with the video to keep individual translations. Completed tracks are ordinary
+SRT files. Older library translations are copied into the video’s JSON on use.
 
 The centered toolbar above the captions includes **−** and **+** for 0.1× speed
 steps. Click the speed value to restore 1×. Use **‹** and **›** to move between cues, or **↻** to loop
 one cue. Choose **A** on the first cue and **B** on the last to repeat the
-whole passage. Click the active **B** to clear the range.
+whole passage immediately. Use the play/pause button between the marks to pause
+or resume. Click a set mark to remove just that boundary and set it on another cue.
+Click **×** after **B** to clear both marks and leave the loop.
 
 Drop files or folders onto the open **Favorites** tab to add media. Folders
 are scanned recursively, and existing favorites keep their order.
+
+**Language learning → Frequency analyzer** colors English words by their rank in
+the bundled OpenSubtitles 2018 frequency list. Word colors default to off for
+each video. Select **Analyze all subtitles** for counts and percentages across
+the English text of the selected track. Repeated words count each time.
+The suggested learner level is a vocabulary-only heuristic based on the smallest
+frequency range covering 95% of occurrences, with a minimum sample of 50 words.

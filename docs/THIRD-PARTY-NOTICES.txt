@@ -12695,3 +12695,10 @@ https://github.com/mozilla/translations and Mozilla Remote Settings.
 The pinned files, source URLs and SHA-256 digests are listed in
 assets/mozilla/downloads.txt. See mozilla/MPL-2.0.txt for the license.
 Node.js and its included third-party notices are in mozilla/node-LICENSE.
+
+English frequency bands (assets/english-frequency.txt)
+Derived from FrequencyWords by Hermit Dave, English OpenSubtitles 2018 list.
+Source: https://github.com/hermitdave/FrequencyWords/blob/525f9b560de45753a5ea01069454e72e9aa541c6/content/2018/en/en_50k.txt
+Corpus: https://opus.nlpl.eu/OpenSubtitles2018.php
+Adaptation: retained the first 5,000 alphabetic English entries (including apostrophe forms) in source order, omitting counts.
+This adapted list is licensed under CC BY-SA 4.0: https://creativecommons.org/licenses/by-sa/4.0/

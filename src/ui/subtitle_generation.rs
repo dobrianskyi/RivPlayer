@@ -33,7 +33,7 @@ pub enum Model {
 }
 
 impl Model {
-    fn file(self) -> &'static str {
+    pub(super) fn file(self) -> &'static str {
         match self {
             Self::GigaAm => "gigaam-v3-e2e-rnnt-Q8_0.gguf",
             Self::ParakeetEnglish => "parakeet-tdt-0.6b-v2-Q8_0.gguf",
