@@ -27,6 +27,14 @@ Download [install-rivplayer.sh](https://github.com/dobrianskyi/RivPlayer/release
 
 You can combine options, for example `bash install-rivplayer.sh --model english --model hy-mt`. The standard installation downloads about 111 MiB. The complete set downloads about 6.4 GiB. Downloads come from RivPlayer’s GitHub Releases. Run the same command again after a connection drop to resume. Compatible installed packages are skipped on update.
 
+### Update only the player
+
+For an existing split installation, run `bash install-rivplayer.sh --core-only` from the new release to update just the player. Your installed Mozilla, Wavo, Hy-MT and model packages keep working. A change to subtitles, controls or word cards does not require downloading the models again.
+
+The first upgrade from the old all-in-one package is different. That package owns the model files, so pacman would remove them when replacing it with just the player. The installer migrates all components together once. If you already have the complete offline kit, use the offline command below to migrate from local files.
+
+For local development, build the player and use `scripts/package-arch.sh --install` with a fresh `RIVPLAYER_PKGREL`. On a split installation this packages and installs only the player, including on systems that have never installed Mozilla. For releases, increment a component’s version and publish its package only when that component changes. A player-only release can reuse the existing release URLs for every engine and model.
+
 ### What's in the release assets?
 
 - `rivplayer-…pkg.tar.zst` contains the Arch player and dictionary. The `portable-core` archive provides both for compatible Linux x86_64 systems.
@@ -49,7 +57,6 @@ Copy the resulting folder to the offline machine. With the required Arch system 
 bash ./rivplayer-kit/install-rivplayer.sh --offline ./rivplayer-kit
 ```
 
-**Upgrading from the old all-in-one package?** Leave it installed and run the installer. It selects all four models and migrates the player and its components in one pacman transaction.
 
 ## Playback
 

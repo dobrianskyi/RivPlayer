@@ -140,7 +140,6 @@ PKG
     (cd "$work" && PKGDEST="$destination" makepkg --force --nodeps)
 }
 
-installed() { [[ $(pacman -Q "$1" 2>/dev/null || true) == "$1 $2" ]]; }
 legacy=false
 if [[ $mode == --install ]] && pacman -Ql rivplayer 2>/dev/null | grep -F '/usr/lib/rivplayer/Hy-MT3-' >/dev/null; then legacy=true; fi
 
@@ -148,7 +147,7 @@ if [[ $mode != --engines ]]; then
     make_component rivplayer "$version" "$pkgrel" 'Native Linux media player and offline study dictionary'
 fi
 if [[ $mode != --player && $mode != --portable-core ]]; then
-    if [[ $mode != --install ]] || ! installed rivplayer-mozilla 1-1; then
+    if [[ $mode != --install || $legacy == true ]] || ! pacman -Q rivplayer >/dev/null 2>&1; then
         make_component rivplayer-mozilla 1 1 'Offline Mozilla English/Russian translator for RivPlayer'
     fi
     if [[ $mode != --install || $legacy == true ]]; then
