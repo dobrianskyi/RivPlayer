@@ -1,4 +1,5 @@
 mod controls;
+mod cue_variants;
 mod dialogs;
 mod file_manager;
 mod layout;
@@ -10,15 +11,18 @@ mod overlays;
 mod preferences;
 mod preview;
 mod sidebar;
+mod storyboard;
+mod study;
 mod subtitle_editor;
 mod subtitle_generation;
 mod subtitle_optimization;
 mod subtitle_translation;
+mod translation_checkpoint;
 mod video;
 
 use std::{
     env,
-    fs::File,
+    fs::{self, File},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::Command,
@@ -37,8 +41,8 @@ use eframe::egui::{
 use eframe::glow::{self, HasContext as _};
 use rivplayer::{
     engine::{
-        BitmapFrame, Captions, DecodeMode, MAX_VOLUME, Options, Picture, Player, Repeat, Track,
-        active_cue,
+        BitmapFrame, Captions, DecodeMode, FORWARD_SKIP_LEAD, MAX_VOLUME, Options, Picture, Player,
+        Repeat, Track, active_cue,
     },
     source::{LocalFile, is_caption},
 };
@@ -55,16 +59,22 @@ use learning::{Command as Learn, CondensedPosition, Learning};
 use library::Library;
 use overlays::{Clock, Drag as OverlayDrag, TimeAction};
 use preferences::{
-    ClickAction, MouseSettings, OriginalSubtitles, PlaybackSettings, SubtitleChoice,
+    ClickAction, MouseSettings, OriginalSubtitles, PlaybackSettings, SubtitleChoice, Tab,
 };
 use subtitle_optimization::State as SubtitleOptimization;
-use subtitle_translation::{Surface as TranslationSurface, Translator};
+use subtitle_translation::{
+    Engine as TranslationEngine, Surface as TranslationSurface, Translator,
+};
 
 const SEEK_OFFSET: f32 = 59.0;
 const VOLUME_STEP: f32 = 5.0;
 const WHEEL_SETTLE: Duration = Duration::from_millis(45);
 const WHEEL_MAX_WAIT: Duration = Duration::from_millis(140);
 const LIBRARY_RETRY: Duration = Duration::from_millis(160);
+const MEDIA_EXTENSIONS: &[&str] = &[
+    "mp4", "m4v", "m4a", "mkv", "mka", "webm", "mov", "avi", "ts", "m2ts", "mts", "mpg", "mpeg",
+    "vob", "flv", "ogg", "oga", "ogv", "opus", "3gp", "mp3", "flac", "ac3", "eac3",
+];
 
 pub fn launch(path: Option<PathBuf>, mut options: Options, position_explicit: bool) -> Result<()> {
     let hardware_acceleration = Library::startup_hardware_acceleration().unwrap_or_else(|err| {
@@ -157,6 +167,7 @@ enum Menu {
     Audio,
     Subtitles,
     SubtitleLanguage,
+    Study,
 }
 
 #[derive(Clone, Copy)]
@@ -181,6 +192,11 @@ enum RowAction {
     GenerateSubtitles(subtitle_generation::Model),
     CancelSubtitles,
     ToggleCondense,
+    StudyMode,
+    Dual,
+    Grammar,
+    KeepStudyControls,
+    TranslateTrack(TranslationEngine),
     VoiceBoost,
 }
 
@@ -272,6 +288,9 @@ struct App {
     requested_caption: Option<CaptionRequest>,
     subtitle_editor: Option<subtitle_editor::Editor>,
     translator: Translator,
+    variants: cue_variants::Variants,
+    caption_words: study::CaptionWords,
+    track_translation: Option<subtitle_translation::TrackTranslation>,
     requested_audio: Option<PathBuf>,
     subtitle_job: Option<subtitle_generation::Job>,
     subtitle_optimization: Option<SubtitleOptimization>,
@@ -301,6 +320,7 @@ struct App {
     layout: Layout,
     playback_cue: Option<PlaybackCue>,
     preview: Preview,
+    storyboard: Option<storyboard::Storyboard>,
     path: Option<PathBuf>,
     queued: Option<QueueItem>,
     saved_at: Instant,
@@ -331,6 +351,7 @@ impl App {
                 "Software rendering requested, but OpenGL selected {renderer}"
             );
         }
+        storyboard::clean_on_startup();
         let renderer = Arc::new(Mutex::new(video::Renderer::new(gl)?));
         let mut fonts = FontDefinitions::default();
         fonts.font_data.insert(
@@ -395,6 +416,9 @@ impl App {
             requested_caption: None,
             subtitle_editor: None,
             translator: Translator::default(),
+            variants: Default::default(),
+            caption_words: Default::default(),
+            track_translation: None,
             requested_audio: None,
             subtitle_job: None,
             subtitle_optimization: None,
@@ -427,6 +451,7 @@ impl App {
             }),
             layout: Layout::new(cc.winit_window().map(Arc::as_ref)),
             playback_cue: None,
+            storyboard: None,
             preview: Preview::new(cc.egui_ctx.clone()),
             path: None,
             queued: None,
@@ -526,6 +551,9 @@ impl App {
                 0.0
             })
         });
+        self.track_translation = None;
+        self.variants = Default::default();
+        self.storyboard = None;
         self.preview.invalidate(&path);
         self.path = Some(path.clone());
         self.media_generation = self.media_generation.wrapping_add(1);
@@ -562,6 +590,9 @@ impl App {
         self.last_video_click = None;
         self.last_input = Instant::now();
         let source = Arc::new(LocalFile(path));
+        if let Some(optimized) = source.optimized_sidecar() {
+            self.learning.media.subtitles = SubtitleChoice::Sidecar(Some(optimized));
+        }
         self.player.open_with_audio(
             source,
             position,
@@ -618,6 +649,9 @@ impl App {
         original: Option<OriginalSubtitles>,
     ) {
         self.subtitle_optimization = None;
+        self.player.set_forward_skip(None);
+        self.track_translation = None;
+        self.variants = Default::default();
         self.player.load_captions(&path);
         self.requested_caption = Some(CaptionRequest {
             path,
@@ -635,6 +669,7 @@ impl App {
             self.learning.media.original_subtitles = request.original;
             self.translator.clear();
             self.playback.captions = request.show_on_video;
+            self.save_playback_preferences();
             self.learning.cue_loop = None;
             self.sync_repeat();
             self.learning.clear_follow();
@@ -656,13 +691,16 @@ impl App {
                 .first()
                 .map_or(Captions::Off, |track| Captions::Track(track.index)),
         };
+        if self.selected_caption != selected {
+            self.player.set_forward_skip(None);
+        }
         self.selected_caption = selected;
         self.player.captions = if self.playback.captions {
             selected
         } else {
             Captions::Off
         };
-        if (self.playback.captions || self.sidebar.subtitles_open() || self.learning.condense)
+        if (self.playback.captions || self.sidebar.subtitles_open() || self.playback.condense)
             && matches!(selected, Captions::Track(_))
         {
             self.player.read_transcript();
@@ -703,7 +741,9 @@ impl App {
     }
 
     fn subtitle_work_pending(&self) -> bool {
-        self.subtitle_job.is_some() || self.optimization_in_progress()
+        self.track_translation.is_some()
+            || self.subtitle_job.is_some()
+            || self.optimization_in_progress()
     }
 
     fn optimization_in_progress(&self) -> bool {
@@ -955,20 +995,32 @@ impl App {
     }
 
     fn condense_playback(&mut self, ctx: &egui::Context) {
-        if !self.learning.condense
+        if !self.playback.condense
             || !self.player.is_playing()
             || self.player.is_loading()
             || self.player.error.is_some()
             || self.player.repeat().is_some()
+            || self.player.captions_loading()
+            || self.player.forward_skip_pending()
             || self.drag.is_some()
             || self.wheel_seek.is_some()
         {
             return;
         }
         let position = self.player.position();
-        match learning::condensed_position(self.player.cues(self.selected_caption), position) {
+        let cues = self.player.cues(self.selected_caption);
+        match learning::condensed_position(cues, position) {
             Some(CondensedPosition::PlayUntil(end)) => {
-                let remaining = (end - position) / self.player.rate();
+                let rate = self.player.rate();
+                let latest = position + FORWARD_SKIP_LEAD * rate;
+                if let Some(skip) = learning::next_condensed_skip(cues, end, latest)
+                    && self.player.duration().is_none_or(|end| skip.target() < end)
+                {
+                    self.player.set_forward_skip(Some(skip));
+                    ctx.request_repaint();
+                    return;
+                }
+                let remaining = (end - position) / rate;
                 if remaining < 0.04 {
                     ctx.request_repaint_after(Duration::from_secs_f64(remaining.max(0.002)));
                 }
@@ -1006,6 +1058,20 @@ impl App {
             return;
         }
         let position = self.player.position();
+        let position = match command {
+            Learn::CueStart | Learn::CueEnd => {
+                let cues = self.player.cues(self.selected_caption);
+                let Some(cue) = active_cue(cues, position).and_then(|i| cues.get(i)) else {
+                    return;
+                };
+                if matches!(command, Learn::CueStart) {
+                    cue.start
+                } else {
+                    cue.end
+                }
+            }
+            _ => position,
+        };
         match command {
             Learn::Translate(index, target) => {
                 let cues = self.player.cues(self.selected_caption);
@@ -1015,8 +1081,6 @@ impl App {
                     self.translator.request(
                         ctx,
                         cue.text.clone(),
-                        cues,
-                        Some(index),
                         TranslationSurface::Sidebar,
                         target,
                     );
@@ -1042,6 +1106,8 @@ impl App {
             Learn::Track(track) => {
                 self.translator.clear();
                 if self.selected_caption != track {
+                    self.track_translation = None;
+                    self.variants = Default::default();
                     self.learning.media.original_subtitles = None;
                     if self
                         .subtitle_optimization
@@ -1063,7 +1129,7 @@ impl App {
                 self.sync_repeat();
                 self.save_media_preferences();
             }
-            Learn::Start => {
+            Learn::Start | Learn::CueStart => {
                 self.learning.media.a = Some(position);
                 if self.learning.range().is_none() {
                     self.learning.media.b = None;
@@ -1073,7 +1139,7 @@ impl App {
                 self.sync_repeat();
                 self.save_media_preferences();
             }
-            Learn::End => {
+            Learn::End | Learn::CueEnd => {
                 if let Some(range) = self
                     .learning
                     .media
@@ -1200,12 +1266,17 @@ impl App {
         self.saved_at = Instant::now();
     }
 
-    fn load_files(&mut self, ctx: &egui::Context, mut files: Vec<PathBuf>, append_only: bool) {
+    fn load_files(
+        &mut self,
+        ctx: &egui::Context,
+        mut files: Vec<PathBuf>,
+        destination: Option<Tab>,
+    ) {
         files.retain(|path| path.is_file());
         let Some(first) = files.first().cloned() else {
             return;
         };
-        if !append_only && files.len() == 1 {
+        if destination.is_none() && files.len() == 1 {
             self.open(ctx, first, None, None, false);
             return;
         }
@@ -1218,9 +1289,13 @@ impl App {
                 *path = canonical;
             }
         }
+        if destination == Some(Tab::Favorites) {
+            self.sidebar.add_favorites(&files);
+            return;
+        }
         match self.sidebar.enqueue(&files) {
             Ok(queue) => {
-                if !append_only {
+                if destination.is_none() {
                     self.open(ctx, files.remove(0), None, queue, false);
                 }
             }
@@ -1264,14 +1339,7 @@ impl App {
                     .collect(),
                 Picker::Media | Picker::Playlist => dialog
                     .set_title("Open media")
-                    .add_filter(
-                        "Video and audio",
-                        &[
-                            "mp4", "m4v", "m4a", "mkv", "mka", "webm", "mov", "avi", "ts", "m2ts",
-                            "mts", "mpg", "mpeg", "vob", "flv", "ogg", "ogv", "opus", "3gp", "mp3",
-                            "flac", "ac3", "eac3",
-                        ],
-                    )
+                    .add_filter("Video and audio", MEDIA_EXTENSIONS)
                     .add_filter("All files", &["*"])
                     .pick_files()
                     .unwrap_or_default(),
@@ -1721,10 +1789,111 @@ impl App {
             return;
         }
         self.bitmap_captions = None;
-        let Some(text) = self.player.caption_at(time) else {
+        let mut toggle = None;
+        let text = if self.learning.media.study && self.player.captions != Captions::Off {
+            let job = self
+                .track_translation
+                .as_ref()
+                .filter(|job| job.show_generated_track());
+            let cues = job.map_or_else(
+                || self.player.cues(self.player.captions),
+                |j| j.display.as_slice(),
+            );
+            let track_engine = if self.player.captions == Captions::Sidecar {
+                self.player
+                    .sidecar_path()
+                    .and_then(TranslationEngine::from_path)
+            } else {
+                None
+            };
+            let until = cues.partition_point(|cue| cue.start <= time);
+            let mut active = Vec::new();
+            for (index, cue) in cues[..until]
+                .iter()
+                .enumerate()
+                .filter(|(_, cue)| cue.end > time)
+            {
+                let (english, russian) = study::lines(&cue.text);
+                if english.is_empty() {
+                    active.push(cue.text.clone());
+                    continue;
+                }
+                let key = cue_variants::CueKey {
+                    start: cue.start.to_bits(),
+                    english,
+                };
+                active.push(
+                    self.variants
+                        .selected(&key)
+                        .map_or_else(|| cue.text.clone(), |ru| format!("{}\n{ru}", key.english)),
+                );
+                toggle = Some(cue_variants::Toggle {
+                    key,
+                    baseline: job.map_or(track_engine, |j| j.translated_engine(index)),
+                    has_russian: !russian.is_empty(),
+                });
+            }
+            if active.is_empty() {
+                self.player.caption_at(time)
+            } else {
+                Some(active.join("\n"))
+            }
+        } else {
+            self.player.caption_at(time)
+        };
+        let Some(text) = text else {
             return;
         };
         let size = (rect.height() * 0.048).clamp(16.0, 40.0) * scale;
+        if self.learning.media.study {
+            if let Some(action) = study::paint(
+                &mut self.caption_words,
+                ui,
+                rect,
+                caption_bottom(rect, controls),
+                size,
+                &text,
+                self.playback.dual,
+                self.playback.grammar,
+                self.learning.cue_loop.is_some(),
+                self.learning.media.a.is_some(),
+                self.learning.ab,
+                self.player.rate(),
+                toggle.as_ref().map(|cue| self.variants.button(cue)),
+            ) {
+                match action {
+                    study::Action::Playback(command) => self.learning_action(ui.ctx(), command),
+                    study::Action::ToggleTranslation => {
+                        if let Some(cue) = toggle {
+                            self.playback.dual = true;
+                            self.save_playback_preferences();
+                            if let Err(error) = self.variants.toggle(
+                                ui.ctx(),
+                                &self.sidebar.db,
+                                cue,
+                                self.player.sidecar_path(),
+                            ) {
+                                self.player.notice = Some(format!("Subtitle variant · {error:#}"));
+                            }
+                        }
+                    }
+                    study::Action::Speed(rate) => {
+                        if self.player.rate() != rate {
+                            self.player.set_rate(rate);
+                            self.save_playback_preferences();
+                        }
+                    }
+                    study::Action::Save(word, meaning, sentence) => {
+                        self.player.notice =
+                            Some(match self.sidebar.save_word(&word, &meaning, &sentence) {
+                                Ok(()) => format!("Saved to Words · {word}"),
+                                Err(err) => format!("Saving word · {err:#}"),
+                            });
+                    }
+                }
+            }
+            return;
+        }
         let padding = vec2(6.0, 1.0) * scale;
         let line_spacing = 3.0 * scale;
         let translation = self
@@ -1827,15 +1996,8 @@ impl App {
             if self.player.is_playing() {
                 self.toggle_playback();
             }
-            let cues = self.player.cues(self.selected_caption);
-            self.translator.request(
-                ui.ctx(),
-                text,
-                cues,
-                active_cue(cues, time),
-                TranslationSurface::Video,
-                target,
-            );
+            self.translator
+                .request(ui.ctx(), text, TranslationSurface::Video, target);
         }
     }
 
@@ -2078,7 +2240,7 @@ impl App {
         } else {
             left + step * 2.0 + 4.0
         };
-        let right_buttons = 3 + u8::from(alarm.is_some());
+        let right_buttons = 4 + u8::from(alarm.is_some());
         let time_end = right - step * f32::from(right_buttons) - 3.0;
         if time_x < time_end {
             let current = timestamp(self.drag.unwrap_or(display_position));
@@ -2096,6 +2258,17 @@ impl App {
             }
         }
 
+        let study = btn(right - step * (caption_slot + 1.0));
+        if button(ui, study, "Language learning", Icon::Translate).clicked() {
+            self.menu = (self.menu != Some(Menu::Study)).then_some(Menu::Study);
+        }
+        if self.learning.media.study {
+            p.rect_filled(
+                Rect::from_center_size(study.center() + vec2(0., 12.), vec2(22., 2.)),
+                1.,
+                RED,
+            );
+        }
         self.caption_button(ui, captions);
         if let Some(label) = alarm {
             let alarm = btn(right - step * 2.5);
@@ -2107,7 +2280,9 @@ impl App {
         if button(ui, settings, "Settings", Icon::Settings).clicked() {
             self.menu = self
                 .menu
-                .is_none_or(|menu| matches!(menu, Menu::Subtitles | Menu::SubtitleLanguage))
+                .is_none_or(|menu| {
+                    matches!(menu, Menu::Study | Menu::Subtitles | Menu::SubtitleLanguage)
+                })
                 .then_some(Menu::Settings);
         }
         let full = if self.fullscreen {
@@ -2129,7 +2304,11 @@ impl App {
                 if let Some(file) = self.path.as_ref().filter(|_| {
                     key.is_some() && !self.player.is_loading() && self.wheel_seek.is_none()
                 }) {
-                    self.preview.get(ui.ctx(), file, key, time, tolerance)
+                    self.storyboard
+                        .as_mut()
+                        .filter(|board| Some(board.track()) == key)
+                        .and_then(|board| board.image(ui.ctx(), time))
+                        .or_else(|| self.preview.get(ui.ctx(), file, key, time, tolerance))
                 } else {
                     self.preview.cancel();
                     None
@@ -2144,6 +2323,13 @@ impl App {
                 pos2(center - margin, track.top() - height - 8.0),
                 vec2(width, height),
             );
+            let p = ui
+                .ctx()
+                .layer_painter(egui::LayerId::new(
+                    egui::Order::Tooltip,
+                    ui.scope_id().with("seek-preview"),
+                ))
+                .with_clip_rect(rect.intersect(ui.clip_rect()));
             p.rect_filled(card, 6.0, PANEL_BACKGROUND);
             if let Some(image) = image {
                 let thumb =
@@ -2180,7 +2366,9 @@ impl App {
     }
 
     fn settings(&mut self, ctx: &egui::Context, player_rect: Rect, menu: Menu) {
-        if menu == Menu::Subtitles && matches!(self.selected_caption, Captions::Track(_)) {
+        if matches!(menu, Menu::Subtitles | Menu::Study)
+            && matches!(self.selected_caption, Captions::Track(_))
+        {
             self.player.read_transcript();
         }
         let info = self.player.info.as_deref();
@@ -2335,7 +2523,7 @@ impl App {
                 let mut rows = vec![
                     Row::toggle(
                         "Condense",
-                        self.learning.condense,
+                        self.playback.condense,
                         RowAction::ToggleCondense,
                     ),
                     Row::toggle(
@@ -2407,6 +2595,56 @@ impl App {
                 }
                 ("Subtitles", rows)
             }
+            Menu::Study => {
+                let mut rows = vec![
+                    Row::toggle(
+                        "Language learning",
+                        self.learning.media.study,
+                        RowAction::StudyMode,
+                    ),
+                    Row::toggle(
+                        "Keep playback controls visible",
+                        self.playback.keep_study_controls,
+                        RowAction::KeepStudyControls,
+                    ),
+                    Row::toggle("English + Russian", self.playback.dual, RowAction::Dual),
+                    Row::toggle(
+                        "Underline parts of speech",
+                        self.playback.grammar,
+                        RowAction::Grammar,
+                    ),
+                ];
+                if let Some(job) = &self.track_translation {
+                    rows.push(Row::choice(
+                        job.progress(),
+                        false,
+                        RowAction::TranslateTrack(job.engine),
+                    ));
+                    if job.paused {
+                        let other = job.engine.other();
+                        rows.push(Row::choice(
+                            format!("Translate track with {}…", other.name()),
+                            false,
+                            RowAction::TranslateTrack(other),
+                        ));
+                    }
+                } else if self.player.has_text_cues(self.selected_caption)
+                    && !self.player.cues(self.selected_caption).is_empty()
+                    && !self.subtitle_work_pending()
+                {
+                    rows.push(Row::choice(
+                        "Translate track locally · Mozilla".into(),
+                        false,
+                        RowAction::TranslateTrack(TranslationEngine::Mozilla),
+                    ));
+                    rows.push(Row::choice(
+                        "Translate track with Hy-MT…".into(),
+                        false,
+                        RowAction::TranslateTrack(TranslationEngine::HyMt),
+                    ));
+                }
+                ("Language learning", rows)
+            }
             Menu::SubtitleLanguage => {
                 let mut rows = Vec::new();
                 for (language, model) in [
@@ -2449,7 +2687,7 @@ impl App {
                     let p = ui.painter();
                     let y = label.center().y;
                     let mut title_x = label.left() + 14.0;
-                    if menu != Menu::Subtitles {
+                    if !matches!(menu, Menu::Subtitles | Menu::Study) {
                         let resp = ui
                             .interact(label, ui.scope_id().with("back"), Sense::click())
                             .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -2581,6 +2819,78 @@ impl App {
             self.menu = None;
             match selected {
                 RowAction::Menu(page) => self.menu = Some(page),
+                RowAction::KeepStudyControls => {
+                    self.playback.keep_study_controls = !self.playback.keep_study_controls;
+                    self.save_playback_preferences();
+                    self.menu = Some(Menu::Study);
+                }
+                RowAction::StudyMode | RowAction::Dual | RowAction::Grammar => {
+                    match selected {
+                        RowAction::StudyMode => {
+                            self.learning.media.study = !self.learning.media.study;
+                            self.save_media_preferences();
+                            if self.learning.media.study {
+                                self.playback.captions = true;
+                                study::warm_dictionary();
+                                self.update_captions();
+                            }
+                        }
+                        RowAction::Dual => self.playback.dual = !self.playback.dual,
+                        _ => self.playback.grammar = !self.playback.grammar,
+                    }
+                    self.save_playback_preferences();
+                    self.menu = Some(Menu::Study);
+                }
+                RowAction::TranslateTrack(engine) => {
+                    if self
+                        .track_translation
+                        .as_ref()
+                        .is_some_and(|job| job.engine != engine)
+                    {
+                        self.track_translation = None;
+                    }
+                    if let Some(job) = &mut self.track_translation {
+                        if job.paused {
+                            job.paused = false;
+                        } else {
+                            job.pause();
+                        }
+                    } else {
+                        let original = match self.selected_caption {
+                            Captions::Track(id) => Some(OriginalSubtitles::Embedded(id)),
+                            Captions::Sidecar => self
+                                .player
+                                .sidecar_path()
+                                .map(|p| OriginalSubtitles::Sidecar(p.into())),
+                            Captions::Off => None,
+                        };
+                        if let Some(original) = original {
+                            let cues = self.player.cues(self.selected_caption);
+                            if !cues.is_empty()
+                                && let Some(video) = &self.path
+                            {
+                                match subtitle_translation::TrackTranslation::new(
+                                    video, cues, original, engine,
+                                ) {
+                                    Ok(job) => {
+                                        self.track_translation = Some(job);
+                                        self.learning.media.study = true;
+                                        self.save_media_preferences();
+                                        self.playback.captions = true;
+                                        self.update_captions();
+                                        self.save_playback_preferences();
+                                    }
+                                    Err(err) => {
+                                        self.player.notice = Some(format!(
+                                            "Opening translation checkpoint · {err:#}"
+                                        ))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.menu = Some(Menu::Study);
+                }
                 RowAction::Settings(tab) => {
                     self.video_dialog = Some(dialogs::Dialog::Settings(tab))
                 }
@@ -2632,7 +2942,11 @@ impl App {
                     ctx.request_repaint();
                 }
                 RowAction::ToggleCondense => {
-                    self.learning.condense = !self.learning.condense;
+                    self.playback.condense = !self.playback.condense;
+                    self.save_playback_preferences();
+                    if !self.playback.condense {
+                        self.player.set_forward_skip(None);
+                    }
                     self.update_captions();
                     ctx.request_repaint();
                 }
@@ -2720,6 +3034,41 @@ fn readable_file(path: &Path) -> bool {
     path.is_file() && File::open(path).is_ok()
 }
 
+fn library_drop_files(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for path in paths {
+        if !path.is_dir() {
+            files.push(path);
+            continue;
+        }
+        let start = files.len();
+        let mut folders = vec![path];
+        while let Some(folder) = folders.pop() {
+            let Ok(entries) = fs::read_dir(folder) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    folders.push(path);
+                } else if path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        MEDIA_EXTENSIONS
+                            .iter()
+                            .any(|media| ext.eq_ignore_ascii_case(media))
+                    })
+                {
+                    files.push(path);
+                }
+            }
+        }
+        files[start..].sort_unstable();
+    }
+    files
+}
+
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.poll_library(ctx) {
@@ -2745,7 +3094,11 @@ impl eframe::App for App {
                             self.player.select_external_audio(Some(path));
                         }
                     } else {
-                        self.load_files(ctx, files, matches!(kind, Picker::Playlist));
+                        self.load_files(
+                            ctx,
+                            files,
+                            matches!(kind, Picker::Playlist).then_some(Tab::Playlist),
+                        );
                     }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => self.dialog = None,
@@ -2761,11 +3114,17 @@ impl eframe::App for App {
         });
         if !dropped.is_empty() {
             let (_, panel) = Layout::regions(ctx.content_rect(), self.sidebar.open);
-            let append_only = self.sidebar.accepts_files()
-                && panel
+            let destination = self.sidebar.drop_tab().filter(|_| {
+                panel
                     .zip(self.layout.pointer(ctx))
-                    .is_some_and(|(panel, point)| panel.contains(point));
-            self.load_files(ctx, dropped, append_only);
+                    .is_some_and(|(panel, point)| panel.contains(point))
+            });
+            let files = if destination.is_some() {
+                library_drop_files(dropped)
+            } else {
+                dropped
+            };
+            self.load_files(ctx, files, destination);
         }
         let was_playing = self.player.is_playing();
         self.handle_media_controls(ctx);
@@ -2777,16 +3136,62 @@ impl eframe::App for App {
                 self.seek_to(seek.target);
             }
         }
+        if self.drag.is_some() || self.wheel_seek.is_some() {
+            self.player.set_forward_skip(None);
+        }
         if let Some(picture) = self.player.tick() {
             self.picture = Some(Arc::new(picture.picture));
             self.serial = self.serial.wrapping_add(1);
         }
-        if !self.player.is_loading() {
+        if let (Some(file), Some(info)) = (&self.path, &self.player.info)
+            && let (Some(track), Some(duration)) = (info.current_video, info.duration)
+            && self
+                .storyboard
+                .as_ref()
+                .is_none_or(|board| board.track() != track)
+        {
+            self.storyboard = Some(storyboard::Storyboard::start(
+                file.clone(),
+                track,
+                info.start,
+                duration,
+                ctx.clone(),
+            ));
+        }
+        if self.player.take_forward_seeked() {
+            self.condense_preroll = self.player.is_loading();
+            self.preview.cancel();
+            self.learning.clear_follow();
+            self.mpris_seeked = true;
+        } else if !self.player.is_loading() {
             self.condense_preroll = false;
         }
         self.update_external_audio();
         self.poll_subtitle_job();
         self.translator.poll(ctx);
+        if let Err(error) = self.variants.poll(ctx, &self.sidebar.db) {
+            self.player.notice = Some(format!("Subtitle variant · {error:#}"));
+        }
+        if self.learning.media.study {
+            study::warm_dictionary();
+        }
+        if let (Some(job), Some(video)) = (&mut self.track_translation, &self.path) {
+            match job.poll(ctx, video, &self.sidebar.db) {
+                Ok(Some(path)) if job.show_generated_track() => {
+                    let original = job.original.clone();
+                    self.variants.track_finished(job.engine);
+                    let variants = std::mem::take(&mut self.variants);
+                    self.load_subtitle_file(path, true, Some(original));
+                    self.variants = variants;
+                }
+                Ok(Some(_)) => self.track_translation = None,
+                Err(error) => {
+                    self.player.notice = Some(format!("Track translation · {error:#}"));
+                    job.pause();
+                }
+                Ok(None) => {}
+            }
+        }
         if self.clock.tick(
             ctx,
             self.playback.time.show_clock && self.player.has_source(),
@@ -2858,7 +3263,8 @@ impl eframe::App for App {
         let (screen, panel) = Layout::regions(workspace, show_panel);
         if let Some(panel) = panel {
             let mut drop_hovered = false;
-            if self.sidebar.accepts_files() && ui.input(|input| !input.raw.hovered_files.is_empty())
+            if self.sidebar.drop_tab().is_some()
+                && ui.input(|input| !input.raw.hovered_files.is_empty())
             {
                 drop_hovered = self
                     .layout
@@ -2879,6 +3285,10 @@ impl eframe::App for App {
                         ui,
                         &self.player,
                         self.selected_caption,
+                        self.track_translation
+                            .as_ref()
+                            .filter(|job| job.show_generated_track())
+                            .map(|job| job.display.as_slice()),
                         self.playback.follow,
                         can_edit_captions,
                         self.playback
@@ -2918,7 +3328,7 @@ impl eframe::App for App {
         }
         self.pointer = pointer;
 
-        let show_controls = !self.player.is_playing()
+        let show_chrome = !self.player.is_playing()
             || (self.player.is_loading() && !self.condense_preroll)
             || self.menu.is_some()
             || matches!(self.video_dialog, Some(dialogs::Dialog::Alarm))
@@ -2927,7 +3337,9 @@ impl eframe::App for App {
             || self.last_input.elapsed() < Duration::from_millis(2700)
             || pointer
                 .is_some_and(|p| screen.contains(p) && p.y > screen.bottom() - SEEK_OFFSET - 16.0);
-        if !show_controls && self.fullscreen {
+        let show_controls =
+            show_chrome || (self.learning.media.study && self.playback.keep_study_controls);
+        if !show_chrome && self.fullscreen {
             ctx.set_cursor_icon(egui::CursorIcon::None);
         }
 
@@ -3003,8 +3415,10 @@ impl eframe::App for App {
                 egui::Spinner::new().size(36.0),
             );
         }
-        if show_controls {
+        if show_chrome {
             self.title_bar(ui, screen);
+        }
+        if show_controls {
             self.control_bar(ui, screen, position);
             if let Some(notice) = &self.player.notice {
                 let at = Rect::from_min_max(
@@ -3076,5 +3490,37 @@ impl eframe::App for App {
         if let Some(gl) = gl {
             self.renderer.lock().unwrap().destroy(gl);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn library_drop_expands_folders_in_order() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let folder = temp.path().join("folder");
+        let nested = folder.join("nested");
+        fs::create_dir_all(&nested)?;
+        let audio = folder.join("a.mp3");
+        let video = nested.join("b.MKV");
+        for file in [
+            &video,
+            &audio,
+            &folder.join("notes.txt"),
+            &nested.join("b.srt"),
+        ] {
+            fs::write(file, [])?;
+        }
+        std::os::unix::fs::symlink(&folder, nested.join("loop"))?;
+        let direct = temp.path().join("explicit-file");
+        fs::write(&direct, [])?;
+
+        assert_eq!(
+            library_drop_files(vec![folder, direct.clone()]),
+            vec![audio, video, direct]
+        );
+        Ok(())
     }
 }

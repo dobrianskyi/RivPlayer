@@ -14,6 +14,7 @@ use super::preferences::{
     OverlayPosition, PlaybackSettings, SidebarView, SubtitleChoice, Tab, TimeDisplay,
     WHEEL_SEEK_RANGE,
 };
+use super::subtitle_translation::{Engine, Language};
 
 pub struct Library(Connection);
 
@@ -112,6 +113,45 @@ impl Library {
             .unwrap_or(true))
     }
 
+    pub fn translation(
+        &self,
+        engine: Engine,
+        target: Language,
+        source: &str,
+    ) -> Result<Option<String>> {
+        Ok(self.0.query_row("SELECT translated FROM cue_translations WHERE engine=?1 AND target=?2 AND source=?3",
+            params![engine.name(),target.name(),source],|row|row.get(0)).optional()?)
+    }
+
+    pub fn save_translation(
+        &self,
+        engine: Engine,
+        target: Language,
+        source: &str,
+        value: &str,
+    ) -> Result<()> {
+        self.0.execute("INSERT OR REPLACE INTO cue_translations(engine,target,source,translated) VALUES(?1,?2,?3,?4)",
+            params![engine.name(),target.name(),source,value])?;
+        Ok(())
+    }
+
+    pub fn save_word(&self, word: &str, translation: &str, sentence: &str) -> Result<()> {
+        self.0.execute(
+            "INSERT OR IGNORE INTO study_words(word,translation,sentence) VALUES (?1,?2,?3)",
+            params![word, translation, sentence],
+        )?;
+        Ok(())
+    }
+
+    pub fn words(&self) -> Result<Vec<(String, String, String)>> {
+        let mut query = self.0.prepare(
+            "SELECT word,translation,sentence FROM study_words ORDER BY word,translation,rowid",
+        )?;
+        Ok(query
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn hardware_acceleration(&self) -> Result<bool> {
         Self::read_hardware_acceleration(&self.0)
     }
@@ -132,6 +172,8 @@ impl Library {
         db.busy_timeout(Duration::ZERO)?;
         db.execute_batch(
             "PRAGMA foreign_keys = ON;
+             CREATE TABLE IF NOT EXISTS cue_translations (engine TEXT NOT NULL, target TEXT NOT NULL, source TEXT NOT NULL, translated TEXT NOT NULL, PRIMARY KEY(engine,target,source));
+             CREATE TABLE IF NOT EXISTS study_words (word TEXT NOT NULL, translation TEXT NOT NULL, sentence TEXT NOT NULL, PRIMARY KEY(word,sentence));
              CREATE TABLE IF NOT EXISTS history (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  path BLOB NOT NULL UNIQUE,
@@ -247,6 +289,28 @@ impl Library {
                 "translation_enabled",
                 "INTEGER NOT NULL DEFAULT 1",
             ),
+            (
+                "playback_preferences",
+                "condense",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "playback_preferences",
+                "study",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            ("playback_preferences", "dual", "INTEGER NOT NULL DEFAULT 1"),
+            (
+                "playback_preferences",
+                "grammar",
+                "INTEGER NOT NULL DEFAULT 1",
+            ),
+            (
+                "playback_preferences",
+                "keep_study_controls",
+                "INTEGER NOT NULL DEFAULT 1",
+            ),
+            ("media_preferences", "study", "INTEGER NOT NULL DEFAULT 0"),
             ("media_preferences", "clock_x", "REAL"),
             ("media_preferences", "clock_y", "REAL"),
             ("media_preferences", "caption_x", "REAL"),
@@ -275,6 +339,16 @@ impl Library {
                     &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
                     [],
                 )?;
+                if table == "media_preferences" && column == "study" {
+                    // The old global switch can be attributed only to the last open video.
+                    schema.execute(
+                        "INSERT INTO media_preferences(path, subtitle_kind, study)
+                         SELECT h.path, 0, 1 FROM playback_session s JOIN history h ON h.id=s.history_id
+                         WHERE s.id=1 AND (SELECT study FROM playback_preferences WHERE id=1)
+                         ON CONFLICT(path) DO UPDATE SET study=1",
+                        [],
+                    )?;
+                }
                 if column == "loop_mode" {
                     schema.execute(
                         "UPDATE playback_preferences SET loop_mode = CASE
@@ -319,6 +393,7 @@ impl Library {
                         1_i64 => Tab::Playlist,
                         2 => Tab::Favorites,
                         3 => Tab::Subtitles,
+                        4 => Tab::Words,
                         _ => Tab::History,
                     },
                     playlist: row.get(2)?,
@@ -330,7 +405,7 @@ impl Library {
     pub fn playback_settings(&self) -> Result<PlaybackSettings> {
         Ok(self.0.query_row(
             "SELECT rate, volume, muted, voice, captions, follow, loop_mode, show_clock, clock_size, show_time_remaining,
-                    translation_enabled
+                    translation_enabled, condense, dual, grammar, keep_study_controls
              FROM playback_preferences WHERE id = 1",
             [],
             |row| {
@@ -352,6 +427,9 @@ impl Library {
                     voice: row.get(3)?,
                     captions: row.get(4)?,
                     translation_enabled: row.get(10)?,
+                    condense: row.get(11)?,
+                    dual: row.get(12)?, grammar: row.get(13)?,
+                    keep_study_controls: row.get(14)?,
                     follow: row.get(5)?,
                     loop_video: matches!(loop_mode, 1 | 3),
                     show_ab: matches!(loop_mode, 2 | 3),
@@ -373,10 +451,10 @@ impl Library {
         let loop_mode = u8::from(settings.loop_video) | (u8::from(settings.show_ab) << 1);
         self.0.execute(
             "UPDATE playback_preferences SET rate=?1, volume=?2, muted=?3, voice=?4, captions=?5, follow=?6, loop_mode=?7,
-                    show_clock=?8, clock_size=?9, show_time_remaining=?10, translation_enabled=?11 WHERE id=1",
+                    show_clock=?8, clock_size=?9, show_time_remaining=?10, translation_enabled=?11, condense=?12, dual=?13, grammar=?14, keep_study_controls=?15 WHERE id=1",
             params![settings.rate, settings.volume, settings.muted, settings.voice, settings.captions, settings.follow,
                     loop_mode, settings.time.show_clock, settings.time.clock_size as u8, settings.time.show_remaining,
-                    settings.translation_enabled],
+                    settings.translation_enabled, settings.condense,settings.dual,settings.grammar, settings.keep_study_controls],
         )?;
         Ok(())
     }
@@ -385,7 +463,7 @@ impl Library {
         Ok(self.0.query_row(
             "SELECT subtitle_kind, subtitle_track, subtitle_path, loop_a, loop_b, video_track, audio_track,
                     clock_x, clock_y, caption_x, caption_y, external_audio_path, clock_zoom, caption_zoom,
-                    original_subtitle_track, original_subtitle_path
+                    original_subtitle_track, original_subtitle_path, study
              FROM media_preferences WHERE path=?1",
             [path.as_os_str().as_bytes()],
             |row| {
@@ -393,6 +471,7 @@ impl Library {
                 let b: Option<f64> = row.get(4)?;
                 let a = a.filter(|a| a.is_finite() && *a >= 0.0);
                 Ok(MediaSettings {
+                    study: row.get(16)?,
                     subtitles: match row.get(0)? {
                         1_i64 => row.get::<_, Option<u32>>(1)?.map_or(SubtitleChoice::Auto, SubtitleChoice::Embedded),
                         2 => SubtitleChoice::Sidecar(row.get::<_, Option<Vec<u8>>>(2)?.map(load_path)),
@@ -437,8 +516,8 @@ impl Library {
         self.0.execute(
             "INSERT INTO media_preferences(path, subtitle_kind, subtitle_track, subtitle_path, loop_a, loop_b, video_track, audio_track,
                                            clock_x, clock_y, caption_x, caption_y, external_audio_path, clock_zoom, caption_zoom,
-                                           original_subtitle_track, original_subtitle_path)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                                           original_subtitle_track, original_subtitle_path, study)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
              ON CONFLICT(path) DO UPDATE SET subtitle_kind=excluded.subtitle_kind, subtitle_track=excluded.subtitle_track,
                                              subtitle_path=excluded.subtitle_path, loop_a=excluded.loop_a, loop_b=excluded.loop_b,
                                              video_track=excluded.video_track, audio_track=excluded.audio_track,
@@ -447,12 +526,12 @@ impl Library {
                                              external_audio_path=excluded.external_audio_path,
                                              clock_zoom=excluded.clock_zoom, caption_zoom=excluded.caption_zoom,
                                              original_subtitle_track=excluded.original_subtitle_track,
-                                             original_subtitle_path=excluded.original_subtitle_path",
+                                             original_subtitle_path=excluded.original_subtitle_path, study=excluded.study",
              params![path.as_os_str().as_bytes(), kind, track, sidecar, settings.a, settings.b, settings.video, settings.audio,
                      settings.clock.position.map(|p| p.x), settings.clock.position.map(|p| p.y),
                      settings.caption.position.map(|p| p.x), settings.caption.position.map(|p| p.y),
                      settings.external_audio.as_ref().map(|p| p.as_os_str().as_bytes()),
-                     settings.clock.zoom, settings.caption.zoom, original_track, original_path],
+                     settings.clock.zoom, settings.caption.zoom, original_track, original_path, settings.study],
         )?;
         Ok(())
     }
@@ -587,11 +666,23 @@ impl Library {
     }
 
     pub fn set_favorite(&mut self, path: &Path, favorite: bool) -> Result<()> {
+        if favorite {
+            self.add_favorites(std::iter::once(path))
+        } else {
+            self.0.execute(
+                "DELETE FROM favorites WHERE path = ?1",
+                [path.as_os_str().as_bytes()],
+            )?;
+            Ok(())
+        }
+    }
+
+    pub fn add_favorites<'a>(&mut self, paths: impl Iterator<Item = &'a Path>) -> Result<()> {
         let tx = self
             .0
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let path = path.as_os_str().as_bytes();
-        if favorite {
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for path in paths {
+            let path = path.as_os_str().as_bytes();
             tx.execute(
                 "INSERT OR IGNORE INTO favorites (path, ordinal)
                  SELECT ?1, COALESCE(MAX(ordinal) + 1, 0) FROM favorites",
@@ -605,8 +696,6 @@ impl Library {
                      cover = COALESCE(media_details.cover, excluded.cover)",
                 [path],
             )?;
-        } else {
-            tx.execute("DELETE FROM favorites WHERE path = ?1", [path])?;
         }
         tx.commit()?;
         Ok(())
@@ -875,6 +964,20 @@ mod tests {
     }
 
     #[test]
+    fn saved_words_keep_distinct_contexts_after_reopening() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("library.sqlite3");
+        let db = Library::init(Connection::open(&path)?)?;
+        db.save_word("garden", "сад", "A quiet garden.")?;
+        db.save_word("garden", "сад", "A quiet garden.")?;
+        db.save_word("garden", "сад", "In the garden.")?;
+        drop(db);
+        let reopened = Library::init(Connection::open(path)?)?;
+        assert_eq!(reopened.words()?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn playback_and_learning_settings_survive_reopening() -> Result<()> {
         let db = Library::temporary()?;
         assert_eq!(db.playback_settings()?, PlaybackSettings::default());
@@ -884,7 +987,11 @@ mod tests {
             muted: true,
             voice: true,
             captions: true,
+            condense: true,
             translation_enabled: false,
+            dual: false,
+            grammar: false,
+            keep_study_controls: false,
             follow: false,
             loop_video: true,
             show_ab: true,
@@ -902,6 +1009,7 @@ mod tests {
         let first = Path::new("first.mp4");
         let second = Path::new("second.mkv");
         let first_media = MediaSettings {
+            study: true,
             subtitles: SubtitleChoice::Sidecar(Some(load_path(b"/tmp/dialog-\xFF.ass".to_vec()))),
             original_subtitles: Some(OriginalSubtitles::Sidecar(load_path(
                 b"/tmp/original-\xFE.srt".to_vec(),

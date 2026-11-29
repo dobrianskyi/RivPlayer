@@ -17,7 +17,7 @@ use super::{
     AudioChunk, BitmapFrame, Cue, DecodeMode, Event, HardwareError, Info, Options, Sidecar,
     TimedPicture,
     captions::{load_sidecar, transcript},
-    output::{AudioOutput, Clock, LoopCut, MAX_VOLUME},
+    output::{AudioOutput, Clock, MAX_VOLUME, PlaybackCut},
     pipeline,
     stretch::Stretch,
 };
@@ -55,9 +55,47 @@ impl Repeat {
     }
 }
 
-struct RepeatPreroll {
+pub const FORWARD_SKIP_LEAD: f64 = 4.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ForwardSkip {
+    from: f64,
+    to: f64,
+}
+
+impl ForwardSkip {
+    pub fn new(from: f64, to: f64) -> Option<Self> {
+        (from.is_finite() && from >= 0.0 && to.is_finite() && to > from)
+            .then_some(Self { from, to })
+    }
+
+    pub fn target(self) -> f64 {
+        self.to
+    }
+}
+
+struct TransitionPreroll {
     session: Session,
     armed: bool,
+}
+
+#[derive(Default)]
+struct AudioRecovery {
+    attempts: usize,
+    retry_at: Option<Instant>,
+    recovered_at: Option<Instant>,
+}
+
+impl AudioRecovery {
+    fn schedule(&mut self, now: Instant) -> bool {
+        let delays = [250, 750, 1500];
+        let Some(delay) = delays.get(self.attempts) else {
+            return false;
+        };
+        self.retry_at = Some(now + Duration::from_millis(*delay));
+        self.recovered_at = None;
+        true
+    }
 }
 
 struct Session {
@@ -275,6 +313,7 @@ pub struct Player {
     session: Option<Session>,
     audio: Option<AudioOutput>,
     retiring_audio: Option<Receiver<()>>,
+    audio_recovery: AudioRecovery,
     clock: Arc<Mutex<Clock>>,
     options: Options,
     user_mode: DecodeMode,
@@ -293,8 +332,10 @@ pub struct Player {
     transcript_origin: Option<f64>,
     pub transcript_error: Option<String>,
     repeat: Option<Repeat>,
-    repeat_preroll: Option<RepeatPreroll>,
-    repeat_epoch: u64,
+    forward_skip: Option<ForwardSkip>,
+    forward_seeked: bool,
+    transition_preroll: Option<TransitionPreroll>,
+    transition_epoch: u64,
     external: bool,
     pub captions: Captions,
     pub info: Option<Box<Info>>,
@@ -314,6 +355,7 @@ impl Player {
             session: None,
             audio: None,
             retiring_audio: None,
+            audio_recovery: AudioRecovery::default(),
             clock: Arc::default(),
             options: Options::default(),
             user_mode: mode,
@@ -332,8 +374,10 @@ impl Player {
             transcript_origin: None,
             transcript_error: None,
             repeat: None,
-            repeat_preroll: None,
-            repeat_epoch: 0,
+            forward_skip: None,
+            forward_seeked: false,
+            transition_preroll: None,
+            transition_epoch: 0,
             external: false,
             captions: Captions::Off,
             info: None,
@@ -396,6 +440,7 @@ impl Player {
         external_audio: Option<PathBuf>,
     ) {
         self.source = Some(source);
+        self.audio_recovery = AudioRecovery::default();
         self.external_audio = external_audio;
         self.external_audio_confirmed = false;
         self.info = None;
@@ -422,7 +467,26 @@ impl Player {
     }
 
     fn restart(&mut self, position: f64) {
-        self.cancel_repeat_preroll();
+        self.reset_decode(position);
+        if let Some(source) = &self.source {
+            let load_sidecar = self.sidecar.is_none() && self.pending_sidecar.is_none();
+            match Session::spawn(
+                source.clone(),
+                self.external_audio.clone(),
+                self.options,
+                self.rate(),
+                load_sidecar,
+                self.wake.clone(),
+            ) {
+                Ok(session) => self.start_session(session),
+                Err(err) => self.fail(format!("Cannot start playback: {err}")),
+            }
+        }
+    }
+
+    fn reset_decode(&mut self, position: f64) {
+        self.forward_skip = None;
+        self.cancel_transition_preroll();
         self.freeze();
         self.session = None;
         self.retire_audio();
@@ -432,33 +496,19 @@ impl Player {
         self.next_frame = None;
         self.embedded.clear();
         self.error = None;
-        let rate = {
-            let mut clock = self.clock.lock().unwrap();
-            clock.position = position;
-            clock.start = None;
-            clock.rate
-        };
-        if let Some(source) = &self.source {
-            let load_sidecar = self.sidecar.is_none() && self.pending_sidecar.is_none();
-            match Session::spawn(
-                source.clone(),
-                self.external_audio.clone(),
-                self.options,
-                rate,
-                load_sidecar,
-                self.wake.clone(),
-            ) {
-                Ok(session) => {
-                    self.session = Some(session);
-                    self.start_pending = Some(Instant::now());
-                    self.preroll = true;
-                }
-                Err(err) => self.fail(format!("Cannot start playback: {err}")),
-            }
-        }
+        let mut clock = self.clock.lock().unwrap();
+        clock.position = position;
+        clock.start = None;
+    }
+
+    fn start_session(&mut self, session: Session) {
+        self.session = Some(session);
+        self.start_pending = Some(Instant::now());
+        self.preroll = true;
     }
 
     pub fn seek(&mut self, position: f64) {
+        self.audio_recovery = AudioRecovery::default();
         if self.has_source() {
             let end = self.duration().unwrap_or(f64::MAX);
             self.restart(position.clamp(0.0, end));
@@ -474,7 +524,6 @@ impl Player {
 
     pub fn finish(&mut self) {
         let end = self.duration().unwrap_or_else(|| self.position());
-        self.cancel_repeat_preroll();
         self.session = None;
         self.next_frame = None;
         self.start_pending = None;
@@ -483,6 +532,9 @@ impl Player {
     }
 
     fn finish_at(&mut self, end: f64) {
+        self.audio_recovery = AudioRecovery::default();
+        self.forward_skip = None;
+        self.cancel_transition_preroll();
         self.wants_play = false;
         self.reached_end = true;
         self.retire_audio();
@@ -497,13 +549,29 @@ impl Player {
 
     pub fn set_repeat(&mut self, repeat: Option<Repeat>) {
         if self.repeat != repeat {
-            self.cancel_repeat_preroll();
+            self.forward_skip = None;
+            self.cancel_transition_preroll();
             self.repeat = repeat;
         }
     }
 
-    fn cancel_repeat_preroll(&mut self) {
-        if self.repeat_preroll.take().is_some() {
+    pub fn forward_skip_pending(&self) -> bool {
+        self.forward_skip.is_some()
+    }
+
+    pub fn set_forward_skip(&mut self, skip: Option<ForwardSkip>) {
+        if self.repeat.is_none() && self.forward_skip != skip {
+            self.cancel_transition_preroll();
+            self.forward_skip = skip;
+        }
+    }
+
+    pub fn take_forward_seeked(&mut self) -> bool {
+        std::mem::take(&mut self.forward_seeked)
+    }
+
+    fn cancel_transition_preroll(&mut self) {
+        if self.transition_preroll.take().is_some() {
             self.clock.lock().unwrap().cut = None;
             if let Some(audio) = &self.audio {
                 audio.clear_staged();
@@ -511,8 +579,14 @@ impl Player {
         }
     }
 
-    fn tick_repeat(&mut self) {
-        let Some(range) = self.repeat else { return };
+    fn tick_transition(&mut self) {
+        let (from, to, lead, forward) = if let Some(range) = self.repeat {
+            (range.end, range.start, 2.0, false)
+        } else if let Some(skip) = self.forward_skip {
+            (skip.from, skip.to, FORWARD_SKIP_LEAD, true)
+        } else {
+            return;
+        };
         if !self.wants_play || self.preroll || self.error.is_some() {
             return;
         }
@@ -521,17 +595,17 @@ impl Player {
         let Some(anchor) = clock.start else { return };
         let now = Instant::now();
         let position = clock.position_at(now);
-        if position < range.end - 2.0 * clock.rate {
+        if position < from - lead * clock.rate {
             return;
         }
-        if self.repeat_preroll.is_none()
-            && position < range.end
+        if self.transition_preroll.is_none()
+            && position < from
             && let Some(source) = &self.source
             && let Ok(session) = Session::spawn(
                 source.clone(),
                 self.external_audio.clone(),
                 Options {
-                    position: range.start,
+                    position: to,
                     ..self.options
                 },
                 clock.rate,
@@ -539,12 +613,12 @@ impl Player {
                 self.wake.clone(),
             )
         {
-            self.repeat_preroll = Some(RepeatPreroll {
+            self.transition_preroll = Some(TransitionPreroll {
                 session,
                 armed: false,
             });
         }
-        if let Some(next) = &mut self.repeat_preroll
+        if let Some(next) = &mut self.transition_preroll
             && !next.armed
             && (info.current_video.is_none() || !next.session.frames.is_empty())
             && (self.audio.is_none()
@@ -554,38 +628,51 @@ impl Player {
                     .as_ref()
                     .is_some_and(|audio| !audio.is_empty()))
         {
-            self.repeat_epoch = self.repeat_epoch.wrapping_add(1);
+            self.transition_epoch = self.transition_epoch.wrapping_add(1);
             if let Some(audio) = &self.audio
                 && let Some(queue) = next.session.audio.take()
             {
-                audio.stage(self.repeat_epoch, queue);
+                audio.stage(self.transition_epoch, queue);
             }
-            self.clock.lock().unwrap().cut = Some(LoopCut {
-                start: range.start,
-                end: range.end,
-                epoch: self.repeat_epoch,
+            self.clock.lock().unwrap().cut = Some(PlaybackCut {
+                start: to,
+                end: from,
+                epoch: self.transition_epoch,
             });
             next.armed = true;
         }
-        if position < range.end && !self.decoded_end.is_some_and(|end| position >= end) {
+        if position < from && (forward || !self.decoded_end.is_some_and(|end| position >= end)) {
             return;
         }
-        let Some(next) = self.repeat_preroll.take().filter(|next| next.armed) else {
-            self.restart(range.start);
-            return;
+        if forward {
+            self.forward_skip = None;
+            self.forward_seeked = true;
+        }
+        let next = match self.transition_preroll.take() {
+            Some(next) if next.armed => next,
+            Some(next) if forward => {
+                // The decoder is still preparing the destination. Continue the same work.
+                self.reset_decode(to);
+                self.start_session(next.session);
+                return;
+            }
+            _ => {
+                self.restart(to);
+                return;
+            }
         };
         // Keep the audio stream and the original wall-clock boundary.
         let boundary =
-            anchor + Duration::from_secs_f64(((range.end - clock.position) / clock.rate).max(0.0));
+            anchor + Duration::from_secs_f64(((from - clock.position) / clock.rate).max(0.0));
         {
             let mut clock = self.clock.lock().unwrap();
             clock.cut = None;
-            clock.epoch = self.repeat_epoch;
-            clock.position = range.start;
+            clock.epoch = self.transition_epoch;
+            clock.position = to;
             clock.start = Some(boundary.min(now));
         }
         self.session = Some(next.session);
-        self.options.position = range.start;
+        self.options.position = to;
         self.next_frame = None;
         self.decoded_end = None;
         self.embedded.clear();
@@ -595,6 +682,7 @@ impl Player {
         if !self.has_source() {
             return;
         }
+        self.audio_recovery = AudioRecovery::default();
         if self.reached_end || self.error.is_some() {
             self.wants_play = true;
             self.seek(if self.reached_end {
@@ -606,7 +694,8 @@ impl Player {
         }
         if self.wants_play {
             self.wants_play = false;
-            self.cancel_repeat_preroll();
+            self.forward_skip = None;
+            self.cancel_transition_preroll();
             self.freeze();
             self.retire_audio();
             self.session = None;
@@ -848,7 +937,9 @@ impl Player {
     }
 
     fn fail(&mut self, message: String) {
-        self.cancel_repeat_preroll();
+        self.audio_recovery = AudioRecovery::default();
+        self.forward_skip = None;
+        self.cancel_transition_preroll();
         self.error = Some(message);
         self.wants_play = false;
         self.start_pending = None;
@@ -856,6 +947,20 @@ impl Player {
         self.freeze();
         self.retire_audio();
         self.session = None;
+    }
+
+    fn audio_output_failed(&mut self, reason: &str) {
+        eprintln!("Audio output failed at {:.3}s: {reason}", self.position());
+        if self.wants_play && self.audio_recovery.schedule(Instant::now()) {
+            self.notice = Some("Reconnecting audio…".into());
+        } else {
+            self.notice = Some(format!(
+                "Audio unavailable after reconnect attempts: {reason}. Pause and resume to retry."
+            ));
+        }
+        self.cancel_transition_preroll();
+        self.forward_skip = None;
+        self.retire_audio();
     }
 
     pub fn tick(&mut self) -> Option<TimedPicture> {
@@ -895,8 +1000,7 @@ impl Player {
             .as_ref()
             .is_some_and(|audio| audio.failed.load(Ordering::Relaxed))
         {
-            self.notice = Some("Audio device stopped".to_owned());
-            self.audio = None;
+            self.audio_output_failed("Audio device stopped");
         }
         if let Some(retiring) = &self.retiring_audio {
             if matches!(
@@ -907,7 +1011,28 @@ impl Player {
             }
             self.retiring_audio = None;
         }
-        self.tick_repeat();
+        if self
+            .audio_recovery
+            .retry_at
+            .is_some_and(|due| Instant::now() >= due)
+        {
+            self.audio_recovery.retry_at = None;
+            self.audio_recovery.attempts += 1;
+            eprintln!(
+                "Reconnecting audio, attempt {} at {:.3}s",
+                self.audio_recovery.attempts,
+                self.position()
+            );
+            self.restart(self.position());
+        }
+        if self
+            .audio_recovery
+            .recovered_at
+            .is_some_and(|since| since.elapsed() >= Duration::from_secs(30))
+        {
+            self.audio_recovery = AudioRecovery::default();
+        }
+        self.tick_transition();
         while let Some(event) = self.session.as_ref().and_then(|s| s.events.try_recv().ok()) {
             match event {
                 Notice::Pipeline(Event::Info(info)) => {
@@ -924,8 +1049,17 @@ impl Player {
                         && let Some(rx) = rx
                     {
                         match AudioOutput::open(rx, self.clock.clone()) {
-                            Ok(audio) => self.audio = Some(audio),
-                            Err(error) => self.notice = Some(format!("Audio output: {error:#}")),
+                            Ok(audio) => {
+                                self.audio = Some(audio);
+                                if self.audio_recovery.attempts > 0 {
+                                    eprintln!("Audio reconnected at {:.3}s", self.position());
+                                    self.audio_recovery.recovered_at = Some(Instant::now());
+                                    if self.notice.as_deref() == Some("Reconnecting audio…") {
+                                        self.notice = None;
+                                    }
+                                }
+                            }
+                            Err(error) => self.audio_output_failed(&format!("{error:#}")),
                         }
                     }
                     self.info = Some(info);
@@ -1018,8 +1152,12 @@ impl Player {
         let seconds = self.next_frame.as_ref().map_or(0.04, |f| {
             (f.picture.time - self.position() - 0.012) / self.rate()
         });
-        let seconds = self.repeat.map_or(seconds, |range| {
-            seconds.min((range.end - self.position()) / self.rate())
+        let boundary = self
+            .repeat
+            .map(|range| range.end)
+            .or(self.forward_skip.map(|skip| skip.from));
+        let seconds = boundary.map_or(seconds, |end| {
+            seconds.min((end - self.position()) / self.rate())
         });
         Some(Duration::from_secs_f64(seconds.clamp(0.002, 0.04)))
     }
@@ -1028,6 +1166,67 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_reconnect_retries_are_delayed_and_bounded() {
+        let now = Instant::now();
+        let mut recovery = AudioRecovery::default();
+        for (attempt, delay) in [250, 750, 1500].into_iter().enumerate() {
+            assert!(recovery.schedule(now));
+            assert_eq!(recovery.retry_at, Some(now + Duration::from_millis(delay)));
+            recovery.retry_at = None;
+            recovery.attempts = attempt + 1;
+        }
+        assert!(!recovery.schedule(now));
+        assert!(recovery.retry_at.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires RIVPLAYER_FIXTURES and an isolated ALSA device"]
+    fn failed_audio_output_reconnects_and_preserves_playback_settings() {
+        let path = PathBuf::from(std::env::var_os("RIVPLAYER_FIXTURES").unwrap())
+            .join("bbb-320x240-2video-2audio.mp4");
+        let mut player = Player::new(|| {}, DecodeMode::Software);
+        player.open(Arc::new(crate::source::LocalFile(path)), 0.5);
+        player.set_rate(1.25);
+        player.restore_volume(0.65, false);
+        player.set_voice_boost(true);
+        player.set_repeat(Repeat::new(0.5, 6.0));
+        let mut failures = 0;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            player.tick();
+            assert!(player.error.is_none(), "{:?}", player.error);
+            if !player.is_loading() && player.position() > 0.7 && player.audio.is_some() {
+                if player.audio_recovery.recovered_at.is_some() {
+                    assert!(player.is_playing());
+                    assert!(player.notice.is_none(), "{:?}", player.notice);
+                    assert_eq!(player.rate(), 1.25);
+                    assert_eq!(player.volume, 0.65);
+                    assert!(player.voice_boost());
+                    assert_eq!(player.repeat(), Repeat::new(0.5, 6.0));
+                    assert_eq!(player.audio_recovery.attempts, failures);
+                    if failures == 2 {
+                        return;
+                    }
+                }
+                if failures == 0 || player.audio_recovery.recovered_at.is_some() {
+                    player
+                        .audio
+                        .as_ref()
+                        .unwrap()
+                        .failed
+                        .store(true, Ordering::Relaxed);
+                    failures += 1;
+                }
+            }
+            thread::sleep(Duration::from_millis(3));
+        }
+        panic!(
+            "Audio did not recover after {failures} simulated failures: {:?}",
+            player.notice
+        );
+    }
 
     #[test]
     fn frame_budget_resumes_after_release_and_wakes_on_cancel() {

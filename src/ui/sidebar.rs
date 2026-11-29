@@ -45,6 +45,7 @@ pub struct Sidebar {
     selected: i64,
     entries: Vec<Entry>,
     favorites: HashSet<PathBuf>,
+    words: Vec<(String, String, String)>,
     rows: Rows,
     dirty: bool,
     name_edit: Option<PlaylistNameEdit>,
@@ -66,6 +67,7 @@ impl Sidebar {
             selected: view.playlist,
             entries: Vec::new(),
             favorites: HashSet::new(),
+            words: Vec::new(),
             rows: Rows::new(ctx),
             dirty: true,
             name_edit: None,
@@ -99,8 +101,19 @@ impl Sidebar {
         self.save_view();
     }
 
-    pub fn accepts_files(&self) -> bool {
-        self.open && self.tab == Tab::Playlist
+    pub fn save_word(&mut self, word: &str, meaning: &str, sentence: &str) -> Result<()> {
+        self.db.save_word(word, meaning, sentence)?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn drop_tab(&self) -> Option<Tab> {
+        (self.open && matches!(self.tab, Tab::Playlist | Tab::Favorites)).then_some(self.tab)
+    }
+
+    pub fn add_favorites(&mut self, files: &[PathBuf]) {
+        let result = self.db.add_favorites(files.iter().map(PathBuf::as_path));
+        self.record(result);
     }
 
     pub fn save(
@@ -189,13 +202,18 @@ impl Sidebar {
 
     fn list(&self) -> List {
         match self.tab {
-            Tab::History | Tab::Subtitles => List::History,
+            Tab::History | Tab::Words | Tab::Subtitles => List::History,
             Tab::Playlist => List::Playlist(self.selected),
             Tab::Favorites => List::Favorites,
         }
     }
 
     fn refresh(&mut self) -> Result<()> {
+        if self.tab == Tab::Words {
+            self.words = self.db.words()?;
+            self.dirty = false;
+            return Ok(());
+        }
         self.playlists = self.db.playlists()?;
         if self
             .playlists
@@ -251,11 +269,12 @@ impl Sidebar {
                 ui.visuals_mut().selection.stroke.color = Color32::WHITE;
                 let mut action = None;
                 let prior = self.tab;
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut self.tab, Tab::History, "History");
                     ui.selectable_value(&mut self.tab, Tab::Playlist, "Playlist");
                     ui.selectable_value(&mut self.tab, Tab::Favorites, "Favorites");
                     ui.selectable_value(&mut self.tab, Tab::Subtitles, "Subtitles");
+                    ui.selectable_value(&mut self.tab, Tab::Words, "Words");
                 });
                 if self.tab != prior {
                     self.name_edit = None;
@@ -278,13 +297,34 @@ impl Sidebar {
                 if let Some(error) = &self.error {
                     ui.colored_label(Color32::LIGHT_RED, error);
                 }
+                if self.tab == Tab::Words {
+                    self.rows.cancel();
+                    if self.words.is_empty() {
+                        ui.weak("Right-click an English subtitle word in Language learning to save it here.");
+                    }
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        let mut previous = ("","");
+                        for (word, meaning, sentence) in &self.words {
+                            if word != previous.0 {
+                                ui.separator();
+                                ui.strong(word);
+                            }
+                            if (word.as_str(), meaning.as_str()) != previous {
+                                ui.label(meaning);
+                                previous = (word,meaning);
+                            }
+                            ui.label(egui::RichText::new(sentence).italics());
+                        }
+                    });
+                    return None;
+                }
                 if self.entries.is_empty() {
                     self.rows.cancel();
                     ui.weak(match self.tab {
                         Tab::History => "Recently played files appear here.",
-                        Tab::Playlist => "Drop files here or choose Add Files.",
-                        Tab::Favorites => "Add favorites from a video's context menu.",
-                        Tab::Subtitles => unreachable!(),
+                        Tab::Playlist => "Drop files or folders here, or choose Add Files.",
+                        Tab::Favorites => "Drop files or folders here to add favorites.",
+                        Tab::Subtitles | Tab::Words => unreachable!(),
                     });
                     return action;
                 }

@@ -1,0 +1,242 @@
+use std::{collections::HashMap, path::Path};
+
+use super::{
+    library::Library,
+    subtitle_translation::{Engine, Language, Surface, Translator},
+};
+use anyhow::Result;
+use eframe::egui;
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+pub struct CueKey {
+    pub start: u64,
+    pub english: String,
+}
+
+pub struct Toggle {
+    pub key: CueKey,
+    pub baseline: Option<Engine>,
+    pub has_russian: bool,
+}
+
+// Look up an exported alternative even when it came from another library database.
+fn exported_translation(base: &Path, engine: Engine, cue: &CueKey) -> Option<String> {
+    let source_engine = Engine::from_path(base)?;
+    let name = base.file_stem()?.to_str()?;
+    let lower = name.to_ascii_lowercase();
+    let prefix = &name[..lower.rfind(source_engine.suffix())?];
+    let parent = base.parent()?;
+    let mut candidates: Vec<_> = std::fs::read_dir(parent)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let filename = path.file_stem()?.to_str()?.to_ascii_lowercase();
+            let suffix = filename.strip_prefix(&format!(
+                "{}{}",
+                prefix.to_ascii_lowercase(),
+                engine.suffix()
+            ))?;
+            let revision = if suffix.is_empty() {
+                1
+            } else {
+                suffix.strip_prefix('-')?.parse::<u32>().ok()?
+            };
+            (path.extension()?.eq_ignore_ascii_case("srt")).then_some((revision, path))
+        })
+        .collect();
+    candidates.sort_unstable_by(|a, b| b.cmp(a));
+    let time = f64::from_bits(cue.start);
+    for (_, path) in candidates {
+        let Ok(cues) = rivplayer::engine::read_sidecar(&path) else {
+            continue;
+        };
+        for line in cues.iter().filter(|c| (c.start - time).abs() <= 0.001) {
+            let (en, ru) = super::study::lines(&line.text);
+            if en == cue.english && !ru.is_empty() {
+                return Some(ru);
+            }
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+pub struct Variants {
+    selected: HashMap<CueKey, (Engine, String)>,
+    pending: Option<(CueKey, Engine)>,
+    translator: Translator,
+}
+
+impl Variants {
+    pub fn track_finished(&mut self, baseline: Engine) {
+        self.selected.retain(|_, (engine, _)| *engine != baseline);
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|(_, engine)| *engine == baseline)
+        {
+            self.pending = None;
+            self.translator.clear();
+        }
+    }
+
+    pub fn selected(&self, key: &CueKey) -> Option<&str> {
+        if let Some((pending, engine)) = &self.pending
+            && pending == key
+        {
+            return Some(match engine {
+                Engine::Mozilla => "Идёт перевод Mozilla…",
+                Engine::HyMt => "Перевод Hy-MT…",
+            });
+        }
+        self.selected.get(key).map(|(_, text)| text.as_str())
+    }
+
+    pub fn button(&self, cue: &Toggle) -> (&'static str, Option<Engine>) {
+        if let Some((key, engine)) = &self.pending
+            && key == &cue.key
+        {
+            return (
+                match engine {
+                    Engine::Mozilla => "Mozilla…",
+                    Engine::HyMt => "Hy-MT…",
+                },
+                Some(*engine),
+            );
+        }
+        let engine = self
+            .selected
+            .get(&cue.key)
+            .map(|(e, _)| *e)
+            .or(cue.baseline.filter(|_| cue.has_russian));
+        (
+            engine.map_or(
+                if cue.has_russian { "SRT" } else { "Translate" },
+                Engine::name,
+            ),
+            engine,
+        )
+    }
+
+    pub fn toggle(
+        &mut self,
+        ctx: &egui::Context,
+        db: &Library,
+        cue: Toggle,
+        sidecar: Option<&Path>,
+    ) -> Result<()> {
+        let cancelled = self.pending.take().is_some_and(|(key, _)| key == cue.key);
+        self.translator.clear();
+        if cancelled {
+            return Ok(());
+        }
+        if cue.has_russian && self.selected.remove(&cue.key).is_some() {
+            return Ok(());
+        }
+        let current = self
+            .selected
+            .get(&cue.key)
+            .map(|(engine, _)| *engine)
+            .or(cue.baseline.filter(|_| cue.has_russian));
+        let next = current.map_or(
+            if cue.has_russian {
+                Engine::HyMt
+            } else {
+                Engine::Mozilla
+            },
+            Engine::other,
+        );
+        if let Some(text) = db.translation(next, Language::Russian, &cue.key.english)? {
+            self.selected.insert(cue.key, (next, text));
+        } else if let Some(text) = sidecar.and_then(|p| exported_translation(p, next, &cue.key)) {
+            db.save_translation(next, Language::Russian, &cue.key.english, &text)?;
+            self.selected.insert(cue.key, (next, text));
+        } else {
+            self.translator.request_with(
+                ctx,
+                cue.key.english.clone(),
+                Surface::Video,
+                Language::Russian,
+                next,
+            );
+            self.pending = Some((cue.key, next));
+        }
+        Ok(())
+    }
+
+    pub fn poll(&mut self, ctx: &egui::Context, db: &Library) -> Result<()> {
+        self.translator.poll(ctx);
+        let Some(result) = self
+            .translator
+            .view(Surface::Video)
+            .and_then(|v| v.result.clone())
+        else {
+            return Ok(());
+        };
+        self.translator.clear();
+        let Some((key, engine)) = self.pending.take() else {
+            return Ok(());
+        };
+        let text = result
+            .map_err(anyhow::Error::msg)?
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.selected.insert(key.clone(), (engine, text.clone()));
+        db.save_translation(engine, Language::Russian, &key.english, &text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cue(start: f64) -> Toggle {
+        Toggle {
+            key: CueKey {
+                start: start.to_bits(),
+                english: "One.".into(),
+            },
+            baseline: Some(Engine::Mozilla),
+            has_russian: true,
+        }
+    }
+
+    #[test]
+    fn pending_translation_replaces_only_its_cue_until_cancelled() -> Result<()> {
+        let db = Library::temporary()?;
+        let mut variants = Variants {
+            pending: Some((cue(1.).key, Engine::HyMt)),
+            ..Default::default()
+        };
+        assert_eq!(variants.selected(&cue(1.).key), Some("Перевод Hy-MT…"));
+        assert!(variants.selected(&cue(5.).key).is_none());
+        variants.toggle(&egui::Context::default(), &db, cue(1.), None)?;
+        assert!(variants.selected(&cue(1.).key).is_none());
+        assert_eq!(variants.button(&cue(1.)).0, "Mozilla");
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_alternative_is_loaded_once_and_toggles_only_this_cue() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().join("movie.mozilla.en-ru.srt");
+        let alt = temp.path().join("movie.hy-mt.en-ru-2.srt");
+        std::fs::write(&alt, "1\n00:00:01,000 --> 00:00:02,000\nOne.\nОдин.\n")?;
+        let db = Library::temporary()?;
+        let mut variants = Variants::default();
+        let ctx = egui::Context::default();
+        variants.toggle(&ctx, &db, cue(1.), Some(&base))?;
+        assert_eq!(variants.button(&cue(1.)).0, "Hy-MT");
+        assert_eq!(variants.selected(&cue(1.).key), Some("Один."));
+        assert_eq!(variants.selected(&cue(5.).key), None);
+        variants.toggle(&ctx, &db, cue(1.), Some(&base))?;
+        assert_eq!(variants.button(&cue(1.)).0, "Mozilla");
+        assert_eq!(variants.selected(&cue(1.).key), None);
+        variants.toggle(&ctx, &db, cue(1.), None)?;
+        assert_eq!(variants.selected(&cue(1.).key), Some("Один."));
+        assert!(variants.pending.is_none());
+        Ok(())
+    }
+}

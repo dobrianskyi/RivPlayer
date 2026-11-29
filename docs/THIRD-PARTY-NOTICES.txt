@@ -12644,3 +12644,54 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+
+Study dictionary (assets/study.tsv)
+English-Russian FreeDict/WikDict, edition 2025.11.23, maintained by Karl Bartel.
+Wiktionary contributors via DBnary and WikDict. Adapted into a compact index
+with selected Russian translations. Dictionary data licensed CC BY-SA 3.0.
+https://download.freedict.org/dictionaries/eng-rus/2025.11.23/
+https://creativecommons.org/licenses/by-sa/3.0/
+English usage examples and irregular forms are adapted from Princeton WordNet.
+WordNet Release 3.0
+
+This software and database is being provided to you, the LICENSEE, by
+Princeton University under the following license.  By obtaining, using
+and/or copying this software and database, you agree that you have
+read, understood, and will comply with these terms and conditions.:
+
+Permission to use, copy, modify and distribute this software and
+database and its documentation for any purpose and without fee or
+royalty is hereby granted, provided that you agree to comply with
+the following copyright notice and statements, including the disclaimer,
+and that the same appear on ALL copies of the software, database and
+documentation, including modifications that you make for internal
+use or for distribution.
+
+WordNet 3.0 Copyright 2006 by Princeton University.  All rights reserved.
+
+THIS SOFTWARE AND DATABASE IS PROVIDED "AS IS" AND PRINCETON
+UNIVERSITY MAKES NO REPRESENTATIONS OR WARRANTIES, EXPRESS OR
+IMPLIED.  BY WAY OF EXAMPLE, BUT NOT LIMITATION, PRINCETON
+UNIVERSITY MAKES NO REPRESENTATIONS OR WARRANTIES OF MERCHANT-
+ABILITY OR FITNESS FOR ANY PARTICULAR PURPOSE OR THAT THE USE
+OF THE LICENSED SOFTWARE, DATABASE OR DOCUMENTATION WILL NOT
+INFRINGE ANY THIRD PARTY PATENTS, COPYRIGHTS, TRADEMARKS OR
+OTHER RIGHTS.
+
+The name of Princeton University or Princeton may not be used in
+advertising or publicity pertaining to distribution of the software
+and/or database.  Title to copyright in this software, database and
+any associated documentation shall at all times remain with
+Princeton University and LICENSEE agrees to preserve same.
+
+Additional English usage examples are from the Tatoeba English CC0 export.
+https://downloads.tatoeba.org/exports/per_language/eng/eng_sentences_CC0.tsv.bz2
+
+Mozilla Firefox Translations
+The Mozilla translation worker, Bergamot JavaScript/Wasm and the English–
+Russian and Russian–English models are bundled locally in mozilla/.
+Sources: https://github.com/mozilla-firefox/firefox/tree/main/toolkit/components/translations
+https://github.com/mozilla/translations and Mozilla Remote Settings.
+The pinned files, source URLs and SHA-256 digests are listed in
+assets/mozilla/downloads.txt. See mozilla/MPL-2.0.txt for the license.
+Node.js and its included third-party notices are in mozilla/node-LICENSE.

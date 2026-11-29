@@ -15,7 +15,7 @@ The YouTube-inspired layout keeps the seek bar, volume, **CC**, settings, and fu
 ![RivPlayer with playback history and library tabs beside the video](docs/screenshots/library.png)
 
 - **History** shows recently opened files and their saved positions. Select an entry to pick up where you left off.
-- **Playlist** keeps files in order and can play the next item automatically. Add files with **Add Files** or drag them into the list.
+- **Playlist** keeps files in order and can play the next item automatically. Drag files or folders into the list, or choose **Add Files**. A dropped folder adds video and audio files from its subfolders too.
 - **Favorites** keeps selected files within reach. Choose **Add to Favorites** from the context menu in the history or playlist.
 
 ![RivPlayer with an active subtitle line, timestamped dialogue, and a repositioned clock](docs/screenshots/subtitles.png)
@@ -83,6 +83,7 @@ The packaging script takes the executable from `target/release/rivplayer` and wr
 - Set **Settings → General → Hardware acceleration** to **Off** and restart RivPlayer to use the CPU for video decoding and Mesa software rendering. The setting is saved locally and applies to RivPlayer. The desktop compositor continues to manage the display.
 - Seek previews are generated in a background thread and cached. Play and pause display a short overlay. Pausing stops the playback clock and releases queued samples. Resuming synchronizes video and audio to the saved position.
 - KDE media keys and the media widget use MPRIS for play, pause, seeking, and playlist navigation.
+- If the audio output fails, RivPlayer retries the connection up to three times from the current position. Audio failures and reconnection attempts are written to the application log.
 - Local file drops work on X11 and native Wayland. Use `RIVPLAYER_WAYLAND=0` for X11 or `RIVPLAYER_WAYLAND=1` for Wayland.
 
 History, playlists, favorites, and settings live in `$XDG_DATA_HOME/rivplayer/library.sqlite3`, with `~/.local/share/rivplayer/library.sqlite3` as the default. When upgrading from RVideoPlayer, RivPlayer automatically opens the existing database in the `rvideoplayer` directory if a new database has yet to be created.
@@ -91,10 +92,10 @@ History, playlists, favorites, and settings live in `$XDG_DATA_HOME/rivplayer/li
 
 - **CC** stays available during playback. Use it to choose a track, open an external file, or toggle **Show on video**. Open the **Subtitles** tab in the library or press `Shift+C` to see the transcript. Embedded text cues are indexed in the background.
 - With **CC → Auto-scroll** enabled, the transcript returns to the current playback position when you resume or seek.
-- **CC → Condense** skips gaps longer than two seconds in the selected track. Short pauses between lines play through normally. The mode applies to the open video and gives active line and A–B loops priority.
+- **CC → Condense** skips gaps longer than two seconds in the selected track. RivPlayer prepares the next subtitle's video and audio ahead of the jump. Short pauses play through normally. The setting is remembered globally and takes effect when the video has subtitles. Active line and A–B loops take priority.
 - **CC → Optimize Subtitles** joins short fragments and absorbs standalone fillers into a neighboring cue's time span. The video overlay shows progress and clears shortly after completion. RivPlayer saves and selects an `.optimized.srt` copy beside the video. **CC → Restore Original Subtitles** returns to the previous track.
 - **CC → Generate subtitles…** asks for the language of the selected audio track. **Russian** uses GigaAM v3, **English** uses Parakeet TDT v2, and **European Languages** uses Parakeet Ultra with automatic language detection. Progress appears where the subtitles are displayed. Use **CC → Cancel subtitle generation** to stop the task. RivPlayer saves and opens the SRT next to the video and keeps previous SRT versions under numbered filenames.
-- Click **Translate subtitle** beside the captions on the video or hover over a transcript line to reveal its translation button. A click translates between English and Russian based on the line's text. Right-click the button to choose **Russian**, **English**, or **German**. Translation runs locally with Hy-MT3 and loads the model on first use. The process closes with the player and unloads its model after five idle minutes. In **Settings → General → Translation**, choose **Disabled** to hide both translation buttons and unload the model immediately.
+- Click **Translate subtitle** beside the captions on the video or hover over a transcript line to reveal its translation button. A click translates between English and Russian based on the line's text. Right-click the button to choose **Russian**, **English**, or **German**. English–Russian translations run locally with Mozilla Bergamot; German uses Hy-MT3. Models load on first use. Both engines close with the player, and Hy-MT can unload its model after five idle minutes. In **Settings → General → Translation**, choose **Disabled** to hide both translation buttons and unload the model immediately.
 - Load external SRT, WebVTT, ASS/SSA, PGS (`.sup`), or VobSub (`.idx` with a matching `.sub`) from the menu or drop them onto the video. Files with the same base name as the video load automatically. ASS/SSA renders as plain text. The transcript lists timestamps for external bitmap subtitles.
 - `Shift+←` and `Shift+→` move between lines. `Shift+↓` replays the active line. `Shift+↑` toggles its loop. Right-click any line and select **Repeat this line** to loop it.
 - Use **A–B controls** in the gear menu to show or hide the timeline controls. Press `[` to set A and `]` to set B and start repeating. `Shift+L` toggles the range repeat, and `Shift+R` clears both points. Points are restored per file, with repeat re-enabled manually. The player prepares the next pass while the current one is playing.
@@ -149,3 +150,39 @@ The engine uses [OxideAV](https://github.com/OxideAV/oxideav-workspace), [rav1d]
 The codec suite checks timestamps and PCM after seeks, audio/video synchronization, damaged VOB playback, DTS Core against reference PCM, and bitmap subtitles. It uses public samples from the [FFmpeg sample archive](https://samples.ffmpeg.org/), the [FATE suite](https://fate-suite.ffmpeg.org/), and [libbitsub-core](https://github.com/altqx/libbitsub/tree/73c7e795808c35f4e63965e5351228d7437627f6/crates/core/src/testfiles).
 
 Dependency licenses and source links are in the [third-party notices](docs/THIRD-PARTY-NOTICES.txt).
+
+### Language learning
+
+Open **Language learning** beside **CC** to enable study captions. With a text
+track selected, **Translate track locally · Mozilla** creates a bilingual SRT
+using the bundled Firefox Bergamot engine. Its English–Russian models and
+JavaScript runtime ship alongside RivPlayer. **Translate track with Hy-MT…**
+translates the entire track with the bundled Hy-MT3 model instead.
+
+Each engine saves its own file beside the video (`video.mozilla.en-ru.srt` or
+`video.hy-mt.en-ru.srt`). Progress is saved after every cue. To resume after
+restarting, choose the same source and engine. English appears above Russian
+and long lines wrap to the available width. Both bilingual display and grammar
+underlines are enabled by default. **Keep playback controls visible** is also
+on by default in Language learning, so the subtitle position stays steady.
+RivPlayer remembers whether Language learning is enabled separately for each video.
+
+Hover over an English word or expression for its Russian meanings, part of
+speech and usage. The bundled FreeDict/WikDict index includes examples from
+WordNet and Tatoeba and shows the current subtitle as context. Green marks nouns,
+red verbs, gold adjectives and purple multiword entries. Right-click an entry
+to save its translation and the subtitle in **Words**.
+
+The colored model button above the subtitles switches the Russian line for the
+current cue. Teal identifies Mozilla and purple identifies Hy-MT. A saved
+alternative opens immediately. On first use the Russian line shows translation progress
+until the requested engine returns its result. Click again to
+restore the original version. RivPlayer caches the result for later playback.
+
+The centered toolbar above the captions includes **−** and **+** for 0.1× speed
+steps. Click the speed value to restore 1×. Use **‹** and **›** to move between cues, or **↻** to loop
+one cue. Choose **A** on the first cue and **B** on the last to repeat the
+whole passage. Click the active **B** to clear the range.
+
+Drop files or folders onto the open **Favorites** tab to add media. Folders
+are scanned recursively, and existing favorites keep their order.

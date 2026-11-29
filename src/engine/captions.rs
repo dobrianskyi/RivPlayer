@@ -226,24 +226,14 @@ pub fn save_cue_edit(
     )
 }
 
-pub(super) fn save_srt_copy<'a>(
+pub fn save_srt_copy<'a>(
     video: &Path,
     suffix: &str,
     cues: impl Iterator<Item = (f64, f64, &'a str)>,
 ) -> Result<PathBuf> {
-    use std::fmt::Write as _;
     let mut output = String::new();
-    for (number, (start, end, text)) in cues.enumerate() {
-        let start = (start * 1000.0).round() as u64;
-        let end = ((end * 1000.0).round() as u64).max(start.saturating_add(1));
-        let body = srt_payload(text, "\n");
-        writeln!(
-            output,
-            "{}\n{} --> {}\n{body}\n",
-            number + 1,
-            srt_time(start),
-            srt_time(end),
-        )?;
+    for (index, (start, end, text)) in cues.enumerate() {
+        output.push_str(&srt_block(index, start, end, text));
     }
     let mut file = stage_srt(video, &output)?;
     for revision in 1.. {
@@ -262,6 +252,18 @@ pub(super) fn save_srt_copy<'a>(
         }
     }
     unreachable!()
+}
+
+pub fn srt_block(index: usize, start: f64, end: f64, text: &str) -> String {
+    let start = (start * 1000.0).round() as u64;
+    let end = ((end * 1000.0).round() as u64).max(start.saturating_add(1));
+    format!(
+        "{}\n{} --> {}\n{}\n\n",
+        index + 1,
+        srt_time(start),
+        srt_time(end),
+        srt_payload(text, "\n")
+    )
 }
 
 fn replace_srt_cues(

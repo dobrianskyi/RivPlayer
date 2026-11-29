@@ -2727,6 +2727,7 @@ dependencies = [
  "eframe",
  "libbitsub-core",
  "libc",
+ "miniz_oxide 0.9.1",
  "opus-decoder",
  "oxideav-ac3",
  "oxideav-avi",

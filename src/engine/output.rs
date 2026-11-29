@@ -42,11 +42,11 @@ pub struct Clock {
     pub volume: f32,
     pub voice: bool,
     pub epoch: u64,
-    pub cut: Option<LoopCut>,
+    pub cut: Option<PlaybackCut>,
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct LoopCut {
+pub(super) struct PlaybackCut {
     pub start: f64,
     pub end: f64,
     pub epoch: u64,
@@ -301,6 +301,10 @@ fn build<T: SizedSample + FromSample<f32>>(
             }
         },
         move |err| {
+            if matches!(err, cpal::StreamError::BufferUnderrun) {
+                eprintln!("Audio output: {err}; backend recovery in progress");
+                return;
+            }
             if !failed.swap(true, Ordering::Relaxed) {
                 eprintln!("Audio output: {err}");
             }
@@ -329,7 +333,7 @@ mod tests {
         let clock = Clock {
             rate: 1.25,
             epoch: 10,
-            cut: Some(LoopCut {
+            cut: Some(PlaybackCut {
                 start: 0.45,
                 end: 1.14,
                 epoch: 11,

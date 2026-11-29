@@ -38,6 +38,43 @@ pub trait MediaSource: Send + Sync {
 
 pub struct LocalFile(pub PathBuf);
 
+impl LocalFile {
+    pub fn optimized_sidecar(&self) -> Option<PathBuf> {
+        let prefix = self.0.with_extension("optimized");
+        let prefix = prefix.file_name()?.as_encoded_bytes();
+        self.caption_files()
+            .filter_map(|path| {
+                let suffix = path.file_stem()?.as_encoded_bytes().strip_prefix(prefix)?;
+                let revision = if suffix.is_empty() {
+                    1
+                } else {
+                    let digits = suffix.strip_prefix(b"-")?;
+                    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+                        return None;
+                    }
+                    std::str::from_utf8(digits).ok()?.parse::<u64>().ok()?
+                };
+                Some((revision, path))
+            })
+            .max()
+            .map(|(_, path)| path)
+    }
+
+    fn caption_files(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        let directory = self
+            .0
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::read_dir(directory)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| is_caption(path) && path.is_file())
+    }
+}
+
 impl MediaSource for LocalFile {
     fn open_described(&self, ctx: &RuntimeContext) -> Result<(Box<dyn Demuxer>, String)> {
         open(ctx, self)
@@ -61,10 +98,23 @@ impl MediaSource for LocalFile {
     }
 
     fn sidecar(&self) -> Option<PathBuf> {
-        ["srt", "vtt", "ass", "ssa", "sup", "idx"]
-            .into_iter()
-            .map(|ext| self.0.with_extension(ext))
-            .find(|p| p.is_file())
+        self.optimized_sidecar()
+            .or_else(|| {
+                ["srt", "vtt", "ass", "ssa", "sup", "idx"]
+                    .into_iter()
+                    .map(|ext| self.0.with_extension(ext))
+                    .find(|p| p.is_file())
+            })
+            .or_else(|| {
+                let stem = self.0.file_stem()?.as_encoded_bytes();
+                self.caption_files()
+                    .filter(|path| {
+                        path.file_name()
+                            .and_then(|name| name.as_encoded_bytes().strip_prefix(stem))
+                            .is_some_and(|suffix| suffix.starts_with(b"."))
+                    })
+                    .min()
+            })
     }
 
     fn byte_len(&self) -> Option<u64> {

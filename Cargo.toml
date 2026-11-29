@@ -17,6 +17,7 @@ cpal = "0.17.3"
 crossbeam-channel = "0.5"
 eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
 libc = "0.2"
+miniz_oxide = "0.9"
 libbitsub-core = "1.13.2"
 opus-decoder = "0.1.1"
 oxideav-ac3 = "0.0.12"

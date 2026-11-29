@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use eframe::egui::{self, Color32, FontId, Rect, Sense, Stroke, pos2, vec2};
-use rivplayer::engine::{Captions, Cue, Player, Repeat, active_cue};
+use rivplayer::engine::{Captions, Cue, ForwardSkip, Player, Repeat, active_cue};
 
 use super::{
     controls::{Icon, PANEL_BACKGROUND, action_icon, draw_scaled},
@@ -21,6 +21,8 @@ pub enum Command {
     Next,
     Replay,
     CueLoop,
+    CueStart,
+    CueEnd,
     RepeatLine(usize),
     Start,
     End,
@@ -32,7 +34,6 @@ pub enum Command {
 pub struct Learning {
     pub media: MediaSettings,
     pub ab: bool,
-    pub condense: bool,
     pub cue_loop: Option<Repeat>,
     last_follow: Option<(Captions, usize)>,
     revealed: Option<usize>,
@@ -63,12 +64,13 @@ impl Learning {
         ui: &mut egui::Ui,
         player: &Player,
         selected: Captions,
+        translated: Option<&[Cue]>,
         follow: bool,
         can_edit: bool,
         translator: Option<&Translator>,
     ) -> Option<Command> {
         let mut command = None;
-        let cues = player.cues(selected);
+        let cues = translated.unwrap_or_else(|| player.cues(selected));
         if cues.is_empty() {
             if player.transcript_loading() && matches!(selected, Captions::Track(_)) {
                 ui.horizontal(|ui| {
@@ -234,6 +236,18 @@ pub fn condensed_position(cues: &[Cue], time: f64) -> Option<CondensedPosition> 
     })
 }
 
+pub fn next_condensed_skip(cues: &[Cue], mut boundary: f64, latest: f64) -> Option<ForwardSkip> {
+    // Follow the same decisions through adjacent cues and short pauses.
+    while boundary <= latest {
+        match condensed_position(cues, boundary)? {
+            CondensedPosition::JumpTo(target) => return ForwardSkip::new(boundary, target),
+            CondensedPosition::PlayUntil(end) if end > boundary => boundary = end,
+            _ => return None,
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 #[test]
 fn condensed_playback_skips_long_gaps_and_keeps_short_pauses() {
@@ -261,6 +275,12 @@ fn condensed_playback_skips_long_gaps_and_keeps_short_pauses() {
     assert_eq!(condensed_position(&cues, 35.0), Some(PlayUntil(36.0)));
     assert_eq!(condensed_position(&cues, 36.0), Some(PlayUntil(38.0)));
     assert_eq!(condensed_position(&cues, 38.0), Some(End));
+    assert_eq!(next_condensed_skip(&cues, 6.0, 11.99), None);
+    assert_eq!(
+        next_condensed_skip(&cues, 6.0, 12.0),
+        ForwardSkip::new(12.0, 36.0)
+    );
+    assert_eq!(next_condensed_skip(&cues, 38.0, 42.0), None);
 }
 
 fn row(

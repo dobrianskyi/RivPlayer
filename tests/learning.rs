@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use rivplayer::{
-    engine::{Captions, DecodeMode, Player, Repeat, active_cue},
+    engine::{Captions, DecodeMode, ForwardSkip, Player, Repeat, active_cue},
     source::LocalFile,
 };
 
@@ -109,5 +109,51 @@ fn repeat_prepares_three_passes_at_two_speeds_with_audio() -> Result<()> {
         assert!(shown > 20, "{name}");
         assert_eq!(player.rate(), rate);
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "run scripts/check-containers.sh with its isolated ALSA device"]
+fn forward_skips_handoff_buffered_video_and_audio() -> Result<()> {
+    let mut player = Player::new(|| {}, DecodeMode::Software);
+    player.set_rate(1.25);
+    player.open(fixture("bbb-320x240-2video-2audio.mp4")?, 0.25);
+    player.set_forward_skip(ForwardSkip::new(1.5, 4.0));
+    let mut skipped = 0;
+    let mut previous = player.position();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while skipped < 2 && Instant::now() < deadline {
+        let frame = player.tick();
+        let position = player.position();
+        if player.take_forward_seeked() {
+            let (from, to) = if skipped == 0 { (1.5, 4.0) } else { (5.0, 7.0) };
+            assert!((from - 0.1..from + 0.02).contains(&previous), "{previous}");
+            assert!((to..to + 0.1).contains(&position), "{position}");
+            assert!(!player.is_loading(), "Buffering after jump to {to}");
+            let frame = frame.context("First buffered frame was missing at the cut")?;
+            assert!(
+                (to - 0.06..to + 0.1).contains(&frame.time),
+                "{}",
+                frame.time
+            );
+            assert!(!player.forward_skip_pending());
+            skipped += 1;
+            if skipped == 1 {
+                player.set_forward_skip(ForwardSkip::new(5.0, 7.0));
+            }
+        }
+        assert!(player.error.is_none(), "{:?}", player.error);
+        assert!(
+            player
+                .notice
+                .as_ref()
+                .is_none_or(|notice| !notice.starts_with("Audio output")),
+            "{:?}",
+            player.notice
+        );
+        previous = position;
+        thread::sleep(Duration::from_millis(3));
+    }
+    assert_eq!(skipped, 2);
     Ok(())
 }

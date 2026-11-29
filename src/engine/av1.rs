@@ -19,19 +19,19 @@ use rav1d::{
     },
 };
 
-use super::decode::{Picture, decode_threads};
+use super::decode::Picture;
 
 pub struct Av1(Option<Dav1dContext>);
 
 impl Av1 {
-    pub fn open(config: &[u8]) -> Result<Self> {
+    pub fn open(config: &[u8], threads: usize) -> Result<Self> {
         let mut settings = MaybeUninit::<Dav1dSettings>::uninit();
         // SAFETY: rav1d initializes the entire settings struct.
         let mut settings = unsafe {
             dav1d_default_settings(NonNull::new_unchecked(settings.as_mut_ptr()));
             settings.assume_init()
         };
-        settings.n_threads = decode_threads() as i32;
+        settings.n_threads = threads as i32;
         settings.max_frame_delay = 4;
         settings.frame_size_limit = 8192 * 4320;
         settings.all_layers = 0;

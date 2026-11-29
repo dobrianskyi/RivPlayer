@@ -50,6 +50,20 @@ fetch() {
     mv -- "$staging/download" "$cache/$file"
 }
 
+# Mozilla inference is completely local, including the JavaScript runtime.
+mkdir -p -- "$staging/mozilla"
+while read -r name checksum url; do
+    fetch "$url" "mozilla-$name" "$checksum"
+    cp --reflink=auto -- "$cache/mozilla-$name" "$staging/mozilla/$name"
+done < "$root/assets/mozilla/downloads.txt"
+node_release=node-v24.22.3-linux-x64
+fetch "https://nodejs.org/dist/v24.22.3/$node_release.tar.xz" "$node_release.tar.xz" \
+    4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb
+tar -xJf "$cache/$node_release.tar.xz" -C "$staging" "$node_release/bin/node" "$node_release/LICENSE"
+mv -- "$staging/$node_release/bin/node" "$staging/mozilla/node"
+mv -- "$staging/$node_release/LICENSE" "$staging/mozilla/node-LICENSE"
+cp -- "$root/assets/mozilla/server.cjs" "$staging/mozilla/"
+
 wavo_version=0.6.0
 wavo_base="https://github.com/vladkens/wavo/releases/download/v$wavo_version"
 fetch "$wavo_base/wavo-v$wavo_version-x86_64-unknown-linux-gnu.tar.gz" wavo.tar.gz \
@@ -108,7 +122,7 @@ cd -- "$staging"
 if [[ "${1:-}" == --portable ]]; then
     bundle="rivplayer-$version-portable-linux-x86_64"
     mkdir -p -- "$bundle/licenses"
-    mv -- rivplayer wavo translator *.gguf "$bundle/"
+    mv -- rivplayer wavo translator mozilla *.gguf "$bundle/"
     mv -- *-LICENSE *-NOTICE Roboto-OFL.txt THIRD-PARTY-NOTICES.txt "$bundle/licenses/"
     tar -I 'gzip -1' -cf "$bundle.tar.gz" "$bundle"
     mv -- "$bundle.tar.gz" "$destination/"
@@ -116,7 +130,7 @@ if [[ "${1:-}" == --portable ]]; then
     exit 0
 fi
 
-tar -czf translation-runtime.tar.gz translator
+tar -czf translation-runtime.tar.gz translator mozilla
 
 printf "pkgver='%s'\npkgrel='%s'\n" "$version" "$pkgrel" > PKGBUILD
 cat >> PKGBUILD <<'PKG'
@@ -145,7 +159,7 @@ source=('rivplayer' 'rivplayer.desktop' 'rivplayer.svg' 'rivplayer.png'
 package() {
     install -Dm755 -t "$pkgdir/usr/lib/rivplayer" "$srcdir/"{rivplayer,wavo}
     install -Dm644 -t "$pkgdir/usr/lib/rivplayer" "$srcdir/"*.gguf
-    cp -a -- "$srcdir/translator" "$pkgdir/usr/lib/rivplayer/"
+    cp -a -- "$srcdir/mozilla" "$srcdir/translator" "$pkgdir/usr/lib/rivplayer/"
     install -d "$pkgdir/usr/bin"
     ln -s ../lib/rivplayer/rivplayer "$pkgdir/usr/bin/rivplayer"
     install -Dm644 "$srcdir/rivplayer.desktop" "$pkgdir/usr/share/applications/rivplayer.desktop"

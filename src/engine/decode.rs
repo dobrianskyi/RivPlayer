@@ -61,6 +61,15 @@ impl VideoDecoder {
     }
 
     pub fn open(ctx: &RuntimeContext, params: &CodecParameters, mode: DecodeMode) -> Result<Self> {
+        Self::open_with_threads(ctx, params, mode, decode_threads())
+    }
+
+    pub(super) fn open_with_threads(
+        ctx: &RuntimeContext,
+        params: &CodecParameters,
+        mode: DecodeMode,
+        threads: usize,
+    ) -> Result<Self> {
         #[cfg(feature = "vaapi")]
         if mode != DecodeMode::Software {
             match super::vaapi::VaDecoder::open(params) {
@@ -76,7 +85,7 @@ impl VideoDecoder {
             bail!("This build has no VA-API support");
         }
         if params.codec_id.as_str() == "av1" {
-            return Ok(Self::Av1(Av1::open(&params.extradata)?));
+            return Ok(Self::Av1(Av1::open(&params.extradata, threads)?));
         }
 
         let mut params = params.clone();
@@ -100,7 +109,7 @@ impl VideoDecoder {
         }
         params.limits.max_pixels_per_frame = 8192 * 4320;
         let mut decoder = ctx.codecs.first_decoder(&params)?;
-        decoder.set_execution_context(&ExecutionContext::with_threads(decode_threads()));
+        decoder.set_execution_context(&ExecutionContext::with_threads(threads));
         Ok(Self::Oxide(decoder, Box::new(params)))
     }
 

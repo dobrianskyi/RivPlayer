@@ -43,6 +43,7 @@ pub enum Tab {
     Playlist = 1,
     Favorites = 2,
     Subtitles = 3,
+    Words = 4,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -108,7 +109,11 @@ pub struct PlaybackSettings {
     pub muted: bool,
     pub voice: bool,
     pub captions: bool,
+    pub condense: bool,
     pub translation_enabled: bool,
+    pub dual: bool,
+    pub grammar: bool,
+    pub keep_study_controls: bool,
     pub follow: bool,
     pub loop_video: bool,
     pub show_ab: bool,
@@ -123,7 +128,11 @@ impl Default for PlaybackSettings {
             muted: false,
             voice: false,
             captions: false,
+            condense: false,
             translation_enabled: true,
+            dual: true,
+            grammar: true,
+            keep_study_controls: true,
             follow: true,
             loop_video: false,
             show_ab: false,
@@ -148,6 +157,7 @@ pub enum OriginalSubtitles {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MediaSettings {
+    pub study: bool,
     pub subtitles: SubtitleChoice,
     pub original_subtitles: Option<OriginalSubtitles>,
     pub video: Option<u32>,

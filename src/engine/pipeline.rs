@@ -203,6 +203,59 @@ pub fn preview(
     sample_preview(source, position, video, cancel).map(|(_, picture)| picture)
 }
 
+/// Decode sparse keyframes in one pass without opening the video for every thumbnail.
+pub fn scan_previews(
+    source: &dyn MediaSource,
+    track: u32,
+    origin: f64,
+    interval: f64,
+    cancel: &AtomicBool,
+    mut emit: impl FnMut(f64, &Picture),
+) -> Result<()> {
+    let ctx = source::runtime();
+    let mut demux = source.open_demuxer(&ctx)?;
+    let stream = demux
+        .streams()
+        .iter()
+        .find(|s| s.index == track)
+        .context("Preview track unavailable")?
+        .clone();
+    demux.set_active_streams(&[track]);
+    let mut decoder =
+        VideoDecoder::open_with_threads(&ctx, &stream.params, DecodeMode::Software, 1)?;
+    let mut next = f64::NEG_INFINITY;
+    while !cancel.load(Ordering::Relaxed) {
+        let packet = match demux.next_packet() {
+            Ok(p) => Some(p),
+            Err(Error::Eof) => None,
+            Err(err) => return Err(err.into()),
+        };
+        if let Some(p) = &packet {
+            if p.stream_index != track || p.flags.discard {
+                continue;
+            }
+            if !p.flags.header {
+                let Some(time) = packet_time(p) else { continue };
+                if !p.flags.keyframe || time < next {
+                    continue;
+                }
+                next = time + interval;
+            } else if !stream.params.extradata.is_empty() {
+                continue;
+            }
+        }
+        for picture in decoder.decode(packet.as_ref())? {
+            if let Some(pts) = picture.timestamp {
+                emit((seconds(pts, stream.time_base) - origin).max(0.0), &picture);
+            }
+        }
+        if packet.is_none() {
+            break;
+        }
+    }
+    Ok(())
+}
+
 pub fn sample_preview(
     source: &dyn MediaSource,
     position: f64,
