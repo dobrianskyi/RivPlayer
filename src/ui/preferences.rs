@@ -158,6 +158,7 @@ pub enum OriginalSubtitles {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MediaSettings {
     pub frequency_colors: bool,
+    pub hide_frequency_legend: bool,
     pub study: bool,
     pub subtitles: SubtitleChoice,
     pub original_subtitles: Option<OriginalSubtitles>,

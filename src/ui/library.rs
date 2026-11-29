@@ -303,6 +303,11 @@ impl Library {
                 "frequency_colors",
                 "INTEGER NOT NULL DEFAULT 0",
             ),
+            (
+                "media_preferences",
+                "hide_frequency_legend",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             ("media_preferences", "study", "INTEGER NOT NULL DEFAULT 0"),
             ("media_preferences", "clock_x", "REAL"),
             ("media_preferences", "clock_y", "REAL"),
@@ -456,7 +461,7 @@ impl Library {
         Ok(self.0.query_row(
             "SELECT subtitle_kind, subtitle_track, subtitle_path, loop_a, loop_b, video_track, audio_track,
                     clock_x, clock_y, caption_x, caption_y, external_audio_path, clock_zoom, caption_zoom,
-                    original_subtitle_track, original_subtitle_path, study, frequency_colors
+                    original_subtitle_track, original_subtitle_path, study, frequency_colors, hide_frequency_legend
              FROM media_preferences WHERE path=?1",
             [path.as_os_str().as_bytes()],
             |row| {
@@ -466,6 +471,7 @@ impl Library {
                 Ok(MediaSettings {
                     study: row.get(16)?,
                     frequency_colors: row.get(17)?,
+                    hide_frequency_legend: row.get(18)?,
                     subtitles: match row.get(0)? {
                         1_i64 => row.get::<_, Option<u32>>(1)?.map_or(SubtitleChoice::Auto, SubtitleChoice::Embedded),
                         2 => SubtitleChoice::Sidecar(row.get::<_, Option<Vec<u8>>>(2)?.map(load_path)),
@@ -510,8 +516,8 @@ impl Library {
         self.0.execute(
             "INSERT INTO media_preferences(path, subtitle_kind, subtitle_track, subtitle_path, loop_a, loop_b, video_track, audio_track,
                                            clock_x, clock_y, caption_x, caption_y, external_audio_path, clock_zoom, caption_zoom,
-                                           original_subtitle_track, original_subtitle_path, study, frequency_colors)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                                           original_subtitle_track, original_subtitle_path, study, frequency_colors, hide_frequency_legend)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
              ON CONFLICT(path) DO UPDATE SET subtitle_kind=excluded.subtitle_kind, subtitle_track=excluded.subtitle_track,
                                              subtitle_path=excluded.subtitle_path, loop_a=excluded.loop_a, loop_b=excluded.loop_b,
                                              video_track=excluded.video_track, audio_track=excluded.audio_track,
@@ -520,12 +526,12 @@ impl Library {
                                              external_audio_path=excluded.external_audio_path,
                                              clock_zoom=excluded.clock_zoom, caption_zoom=excluded.caption_zoom,
                                              original_subtitle_track=excluded.original_subtitle_track,
-                                             original_subtitle_path=excluded.original_subtitle_path, study=excluded.study, frequency_colors=excluded.frequency_colors",
+                                             original_subtitle_path=excluded.original_subtitle_path, study=excluded.study, frequency_colors=excluded.frequency_colors, hide_frequency_legend=excluded.hide_frequency_legend",
              params![path.as_os_str().as_bytes(), kind, track, sidecar, settings.a, settings.b, settings.video, settings.audio,
                      settings.clock.position.map(|p| p.x), settings.clock.position.map(|p| p.y),
                      settings.caption.position.map(|p| p.x), settings.caption.position.map(|p| p.y),
                      settings.external_audio.as_ref().map(|p| p.as_os_str().as_bytes()),
-                     settings.clock.zoom, settings.caption.zoom, original_track, original_path, settings.study, settings.frequency_colors],
+                     settings.clock.zoom, settings.caption.zoom, original_track, original_path, settings.study, settings.frequency_colors, settings.hide_frequency_legend],
         )?;
         Ok(())
     }
@@ -1004,6 +1010,7 @@ mod tests {
         let second = Path::new("second.mkv");
         let first_media = MediaSettings {
             frequency_colors: true,
+            hide_frequency_legend: true,
             study: true,
             subtitles: SubtitleChoice::Sidecar(Some(load_path(b"/tmp/dialog-\xFF.ass".to_vec()))),
             original_subtitles: Some(OriginalSubtitles::Sidecar(load_path(

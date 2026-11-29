@@ -303,6 +303,7 @@ pub fn paint(
     dual: bool,
     colors: bool,
     frequency_colors: bool,
+    show_frequency_legend: bool,
     looping: bool,
     has_a: bool,
     has_b: bool,
@@ -478,7 +479,7 @@ pub fn paint(
         .clamp(10., 26.);
     let total_width = compact_buttons * (button_width + gap) + rate_width + variant_width;
     let mut left = rect.center().x - total_width / 2.;
-    if frequency_colors {
+    if frequency_colors && show_frequency_legend {
         y = super::frequency::paint_legend(ui, rect, y - 2.);
     }
     let panel_y = (y - 28.).max(rect.top());

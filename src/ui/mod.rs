@@ -200,6 +200,7 @@ enum RowAction {
     Dual,
     Grammar,
     FrequencyColors,
+    FrequencyLegend,
     AnalyzeFrequency,
     FrequencyInfo(Color32),
     KeepStudyControls,
@@ -1913,6 +1914,7 @@ impl App {
                 self.playback.dual,
                 self.playback.grammar,
                 self.learning.media.frequency_colors,
+                !self.learning.media.hide_frequency_legend,
                 self.learning.cue_loop.is_some(),
                 self.learning.media.a.is_some(),
                 self.learning.media.b.is_some(),
@@ -2741,6 +2743,11 @@ impl App {
                         self.learning.media.frequency_colors,
                         RowAction::FrequencyColors,
                     ),
+                    Row::toggle(
+                        "Show frequency color legend",
+                        !self.learning.media.hide_frequency_legend,
+                        RowAction::FrequencyLegend,
+                    ),
                     Row::choice(
                         "Analyze all subtitles".into(),
                         false,
@@ -2978,6 +2985,12 @@ impl App {
                 RowAction::FrequencyInfo(_) => {}
                 RowAction::FrequencyColors => {
                     self.learning.media.frequency_colors = !self.learning.media.frequency_colors;
+                    self.save_media_preferences();
+                    self.menu = Some(Menu::Frequency);
+                }
+                RowAction::FrequencyLegend => {
+                    self.learning.media.hide_frequency_legend =
+                        !self.learning.media.hide_frequency_legend;
                     self.save_media_preferences();
                     self.menu = Some(Menu::Frequency);
                 }
