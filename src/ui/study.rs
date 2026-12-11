@@ -11,9 +11,16 @@ struct SenseEntry {
     example: &'static str,
 }
 
+#[derive(Clone, Copy)]
+struct Reading {
+    ipa: &'static str,
+    russian: &'static str,
+}
+
 struct Dictionary {
     entries: HashMap<&'static str, Vec<SenseEntry>>,
     forms: HashMap<&'static str, &'static str>,
+    ipa: HashMap<(&'static str, &'static str), Reading>,
 }
 
 static DICTIONARY: LazyLock<Dictionary> = LazyLock::new(|| {
@@ -36,7 +43,20 @@ static DICTIONARY: LazyLock<Dictionary> = LazyLock::new(|| {
             });
         }
     }
-    Dictionary { entries, forms }
+    let ipa = include_str!("../../assets/study-ipa.tsv")
+        .lines()
+        .filter_map(|line| {
+            let (word, rest) = line.split_once('\t')?;
+            let (pos, rest) = rest.split_once('\t')?;
+            let (ipa, russian) = rest.split_once('\t')?;
+            Some(((word, pos), Reading { ipa, russian }))
+        })
+        .collect();
+    Dictionary {
+        entries,
+        forms,
+        ipa,
+    }
 });
 
 pub fn warm_dictionary() {
@@ -47,6 +67,42 @@ pub fn warm_dictionary() {
 }
 
 impl Dictionary {
+    fn pronunciation(&self, spoken: &str, pos: &str) -> Option<String> {
+        let word = spoken.to_ascii_lowercase().replace('’', "'");
+        let reading = self
+            .ipa
+            .get(&(word.as_str(), pos))
+            .or_else(|| self.ipa.get(&(word.as_str(), "")));
+        let (ipa, russian) = if let Some(reading) = reading {
+            (reading.ipa.to_owned(), reading.russian.to_owned())
+        } else {
+            let parts = word
+                .split_whitespace()
+                .map(|part| self.ipa.get(&(part, "")))
+                .collect::<Option<Vec<_>>>()?;
+            let phonemes = parts
+                .iter()
+                .map(|part| part.ipa.trim_matches('/'))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let russian = if parts.iter().all(|part| !part.russian.is_empty()) {
+                parts
+                    .iter()
+                    .map(|part| part.russian)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            } else {
+                String::new()
+            };
+            (format!("/{phonemes}/"), russian)
+        };
+        Some(if russian.is_empty() {
+            ipa
+        } else {
+            format!("{ipa} · {russian}")
+        })
+    }
+
     fn lookup(&self, word: &str) -> Option<&'static str> {
         let exact = |key: &str| self.entries.get_key_value(key).map(|(&lemma, _)| lemma);
         if let Some(lemma) = self.forms.get(word).copied().or_else(|| exact(word)) {
@@ -219,6 +275,104 @@ fn part_color(pos: &str) -> Option<Color32> {
     }
 }
 
+pub fn word_meanings(word: &str) -> Vec<(&'static str, &'static str)> {
+    let word = word
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+        .replace('’', "'");
+    DICTIONARY
+        .lookup(&word)
+        .and_then(|lemma| DICTIONARY.entries.get(lemma))
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|entry| (entry.translation, entry.example))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn pronunciation(word: &str, meaning: &str) -> Option<String> {
+    let pos = DICTIONARY
+        .lookup(word)
+        .and_then(|lemma| DICTIONARY.entries.get(lemma))
+        .and_then(|entries| entries.iter().find(|entry| entry.translation == meaning))
+        .map_or("", |entry| entry.pos);
+    DICTIONARY.pronunciation(word, pos)
+}
+
+pub fn saved_word_heading(ui: &mut egui::Ui, word: &str, meaning: &str) -> bool {
+    use super::controls::{self, Icon};
+    let pronunciation = pronunciation(word, meaning);
+    let font = FontId::new(15., egui::FontFamily::Name("Study phonetics".into()));
+    let reading = pronunciation.as_ref().map(|text| {
+        ui.painter()
+            .layout_no_wrap(text.clone(), font.clone(), Color32::from_gray(230))
+    });
+    let mut job = super::frequency::layout(word, FontId::proportional(15.), f32::INFINITY);
+    for section in &mut job.sections {
+        if section.format.color != Color32::WHITE {
+            section.format.underline = Stroke::new(2., section.format.color);
+        }
+        section.format.color = Color32::WHITE;
+    }
+    let word_width = ui.fonts_mut(|fonts| fonts.layout_job(job.clone()).size().x);
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.), Sense::hover());
+    let gap = ui.spacing().item_spacing.x;
+    let remove_rect = Rect::from_min_size(pos2(row.right() - 24., row.top()), vec2(24., 26.));
+    let remove = controls::named_button(ui, remove_rect, word, "Delete saved word", Icon::Remove);
+    let mut right = remove_rect.left() - gap;
+    if let Some(reading) = reading {
+        let inline = word_width + gap + reading.size().x <= right - row.left();
+        let width = if inline { reading.size().x } else { 24. };
+        let area = Rect::from_min_max(pos2(right - width, row.top()), pos2(right, row.bottom()));
+        if inline {
+            ui.painter().galley(
+                pos2(area.left(), area.center().y - reading.size().y / 2.),
+                reading,
+                Color32::WHITE,
+            );
+        } else {
+            let response = ui.interact(
+                area,
+                ui.scope_id().with(("saved-word-reading", word)),
+                Sense::hover(),
+            );
+            let center = area.center();
+            let ink = Color32::from_gray(if response.hovered() { 255 } else { 220 });
+            ui.painter()
+                .circle_stroke(center, 7., Stroke::new(1.5, ink));
+            ui.painter().circle_filled(center + vec2(0., -3.), 1., ink);
+            ui.painter().line_segment(
+                [center + vec2(0., 0.), center + vec2(0., 4.)],
+                Stroke::new(1.5, ink),
+            );
+            response.on_hover_ui(|ui| {
+                ui.label(egui::RichText::new(pronunciation.as_deref().unwrap()).font(font));
+            });
+        }
+        right = area.left() - gap;
+    }
+    job.wrap.max_width = (right - row.left()).max(1.);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    ui.painter().galley(
+        pos2(row.left(), row.center().y - galley.size().y / 2.),
+        galley,
+        Color32::WHITE,
+    );
+    ui.interact(
+        Rect::from_min_max(row.min, pos2(right.max(row.left()), row.bottom())),
+        ui.scope_id().with(("saved-word", word)),
+        Sense::hover(),
+    )
+    .on_hover_text(word);
+    remove.clicked()
+}
+
 fn word_card(ui: &mut egui::Ui, token: &Token, entries: Option<&[SenseEntry]>, english: &str) {
     use super::frequency::{BANDS, words};
     use egui::RichText;
@@ -227,28 +381,55 @@ fn word_card(ui: &mut egui::Ui, token: &Token, entries: Option<&[SenseEntry]>, e
         .skip(token.start)
         .take(token.end - token.start)
         .collect();
-    ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new(token.lemma.unwrap_or(&spoken))
-                .size(18.)
-                .strong(),
+    let bands: Vec<_> = words(&spoken).collect();
+    // Give the header the card's width so short entries have a true right edge.
+    let width = ui
+        .available_width()
+        .min(ui.ctx().content_rect().width() - 24.)
+        .max(1.);
+    ui.set_width(width);
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::Label::new(
+                RichText::new(token.lemma.unwrap_or(&spoken))
+                    .size(18.)
+                    .strong(),
+            )
+            .wrap(),
         );
-        let multiple = words(&spoken).nth(1).is_some();
-        for (range, band) in words(&spoken) {
-            let (label, color) = BANDS[band];
-            let text = if multiple {
-                format!("{} · {label}", &spoken[range])
-            } else {
-                label.into()
-            };
-            egui::Frame::new()
-                .fill(color.gamma_multiply(0.20))
-                .corner_radius(4.)
-                .inner_margin(egui::Margin::symmetric(5, 1))
-                .show(ui, |ui| {
-                    ui.label(RichText::new(text).color(color).size(12.));
-                });
-        }
+        ui.with_layout(
+            egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+            |ui| {
+                for (range, band) in bands.iter().rev() {
+                    let (label, color) = BANDS[*band];
+                    let text = if bands.len() > 1 {
+                        format!("{} · {label}", &spoken[range.clone()])
+                    } else {
+                        label.into()
+                    };
+                    egui::Frame::new()
+                        .fill(color.gamma_multiply(0.20))
+                        .corner_radius(4.)
+                        .inner_margin(egui::Margin::symmetric(5, 1))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(text).color(color).size(12.));
+                        });
+                }
+                let pos = entries
+                    .and_then(|senses| senses.get(token.sense))
+                    .map_or("", |entry| entry.pos);
+                if let Some(ipa) = DICTIONARY.pronunciation(&spoken, pos) {
+                    ui.label(
+                        RichText::new(ipa)
+                            .font(FontId::new(
+                                15.,
+                                egui::FontFamily::Name("Study phonetics".into()),
+                            ))
+                            .color(Color32::from_gray(230)),
+                    );
+                }
+            },
+        );
     });
     if let Some(entries) = entries {
         for entry in entries {
@@ -580,6 +761,138 @@ pub fn paint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_words_find_translations_for_forms_and_expressions() {
+        assert!(!word_meanings("  Voice  ").is_empty());
+        assert_eq!(word_meanings("went"), word_meanings("go"));
+        assert_eq!(word_meanings("take   off"), word_meanings("take off"));
+        assert!(word_meanings("xqzzt").is_empty());
+        let (meaning, _) = word_meanings("voice")[0];
+        assert!(pronunciation("voice", meaning).is_some());
+    }
+
+    #[test]
+    fn saved_word_headings_fit_wide_and_narrow_panels() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.families.insert(
+            egui::FontFamily::Name("Study phonetics".into()),
+            fonts.families[&egui::FontFamily::Proportional].clone(),
+        );
+        ctx.set_fonts(fonts);
+        for (width, word, compact) in [
+            (600., "voice", false),
+            (100., "voice", true),
+            (140., "take off", true),
+        ] {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |root| {
+                root.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(Rect::from_min_size(pos2(0., 0.), vec2(width, 100.))),
+                    |ui| {
+                        let left = ui.cursor().left();
+                        saved_word_heading(ui, word, "");
+                        assert!(
+                            ui.min_rect().right() <= left + width + 1.,
+                            "width={width} left={left} rect={:?}",
+                            ui.min_rect()
+                        );
+                    },
+                );
+            });
+            output.textures_delta.clear();
+            let text = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let heading = text
+                .iter()
+                .find(|text| text.galley.job.text == word)
+                .unwrap();
+            assert_eq!(heading.pos.x, 0., "Saved words must start at the left edge");
+            for (range, band) in super::super::frequency::words(word) {
+                let section = heading
+                    .galley
+                    .job
+                    .sections
+                    .iter()
+                    .find(|section| (section.byte_range.start.0..section.byte_range.end.0) == range)
+                    .unwrap();
+                assert_eq!(
+                    section.format.underline.color,
+                    super::super::frequency::BANDS[band].1
+                );
+                assert_eq!(section.format.underline.width, 2.);
+            }
+            assert!(!text.iter().any(|text| text.galley.job.text.contains('ⓘ')));
+            assert_eq!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|shape| matches!(shape.shape, egui::Shape::Circle(_))),
+                compact
+            );
+            let reading = text.iter().find(|text| text.galley.job.text.contains('/'));
+            assert_eq!(reading.is_some(), !compact);
+            if let Some(reading) = reading {
+                assert!(reading.pos.x >= heading.pos.x + heading.galley.size().x);
+                assert!(reading.pos.x + reading.galley.size().x <= width - 24.);
+            }
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn saved_word_delete_button_reports_click_even_without_pronunciation() {
+        let ctx = egui::Context::default();
+        let point = pos2(188., 13.);
+        let mut clicked = false;
+        for pressed in [None, Some(true), Some(false)] {
+            let mut input = egui::RawInput::default();
+            input.events.push(egui::Event::PointerMoved(point));
+            if let Some(pressed) = pressed {
+                input.events.push(egui::Event::PointerButton {
+                    pos: point,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut output = ctx.run_ui(input, |root| {
+                root.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(Rect::from_min_size(pos2(0., 0.), vec2(200., 100.))),
+                    |ui| {
+                        clicked = saved_word_heading(ui, "xqzzt", "");
+                    },
+                );
+            });
+            output.textures_delta.clear();
+            assert_eq!(clicked, pressed == Some(false));
+        }
+    }
+
+    #[test]
+    fn cards_use_ipa_for_the_spoken_form_and_part_of_speech() {
+        assert_eq!(
+            DICTIONARY.pronunciation("Voice", "noun").as_deref(),
+            Some("/vɔɪs/ · войс")
+        );
+        assert_ne!(
+            DICTIONARY.pronunciation("went", "verb"),
+            DICTIONARY.pronunciation("go", "verb")
+        );
+        assert!(DICTIONARY.pronunciation("went", "verb").is_some());
+        assert_ne!(
+            DICTIONARY.pronunciation("close", "verb"),
+            DICTIONARY.pronunciation("close", "adjective")
+        );
+    }
 
     #[test]
     fn bilingual_cues_join_wrapped_lines_by_language() {

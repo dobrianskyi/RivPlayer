@@ -131,6 +131,12 @@ impl Library {
         Ok(())
     }
 
+    pub fn delete_word(&self, word: &str) -> Result<()> {
+        self.0
+            .execute("DELETE FROM study_words WHERE word=?1", [word])?;
+        Ok(())
+    }
+
     pub fn words(&self) -> Result<Vec<(String, String, String)>> {
         let mut query = self.0.prepare(
             "SELECT word,translation,sentence FROM study_words ORDER BY word,translation,rowid",
@@ -308,6 +314,11 @@ impl Library {
                 "hide_frequency_legend",
                 "INTEGER NOT NULL DEFAULT 0",
             ),
+            (
+                "playback_preferences",
+                "network_previews",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             ("media_preferences", "study", "INTEGER NOT NULL DEFAULT 0"),
             ("media_preferences", "clock_x", "REAL"),
             ("media_preferences", "clock_y", "REAL"),
@@ -403,7 +414,7 @@ impl Library {
     pub fn playback_settings(&self) -> Result<PlaybackSettings> {
         Ok(self.0.query_row(
             "SELECT rate, volume, muted, voice, captions, follow, loop_mode, show_clock, clock_size, show_time_remaining,
-                    translation_enabled, condense, dual, grammar, keep_study_controls
+                    translation_enabled, condense, dual, grammar, keep_study_controls, network_previews
              FROM playback_preferences WHERE id = 1",
             [],
             |row| {
@@ -428,6 +439,7 @@ impl Library {
                     condense: row.get(11)?,
                     dual: row.get(12)?, grammar: row.get(13)?,
                     keep_study_controls: row.get(14)?,
+                    network_previews: row.get(15)?,
                     follow: row.get(5)?,
                     loop_video: matches!(loop_mode, 1 | 3),
                     show_ab: matches!(loop_mode, 2 | 3),
@@ -449,10 +461,10 @@ impl Library {
         let loop_mode = u8::from(settings.loop_video) | (u8::from(settings.show_ab) << 1);
         self.0.execute(
             "UPDATE playback_preferences SET rate=?1, volume=?2, muted=?3, voice=?4, captions=?5, follow=?6, loop_mode=?7,
-                    show_clock=?8, clock_size=?9, show_time_remaining=?10, translation_enabled=?11, condense=?12, dual=?13, grammar=?14, keep_study_controls=?15 WHERE id=1",
+                    show_clock=?8, clock_size=?9, show_time_remaining=?10, translation_enabled=?11, condense=?12, dual=?13, grammar=?14, keep_study_controls=?15, network_previews=?16 WHERE id=1",
             params![settings.rate, settings.volume, settings.muted, settings.voice, settings.captions, settings.follow,
                     loop_mode, settings.time.show_clock, settings.time.clock_size as u8, settings.time.show_remaining,
-                    settings.translation_enabled, settings.condense,settings.dual,settings.grammar, settings.keep_study_controls],
+                    settings.translation_enabled, settings.condense,settings.dual,settings.grammar, settings.keep_study_controls, settings.network_previews],
         )?;
         Ok(())
     }
@@ -978,6 +990,28 @@ mod tests {
     }
 
     #[test]
+    fn deleting_saved_word_removes_all_contexts_and_survives_reopening() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("library.sqlite3");
+        let db = Library::init(Connection::open(&path)?)?;
+        db.save_word("garden", "сад", "A quiet garden.")?;
+        db.save_word("garden", "сад", "In the garden.")?;
+        db.save_word("garden", "садовый", "A garden wall.")?;
+        db.save_word("voice", "голос", "A quiet voice.")?;
+        db.delete_word("garden")?;
+        drop(db);
+        let reopened = Library::init(Connection::open(path)?)?;
+        assert_eq!(
+            reopened.words()?,
+            vec![("voice".into(), "голос".into(), "A quiet voice.".into())]
+        );
+        reopened.delete_word("garden")?;
+        reopened.save_word("garden", "сад", "A quiet garden.")?;
+        assert_eq!(reopened.words()?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn playback_and_learning_settings_survive_reopening() -> Result<()> {
         let db = Library::temporary()?;
         assert_eq!(db.playback_settings()?, PlaybackSettings::default());
@@ -992,6 +1026,7 @@ mod tests {
             dual: false,
             grammar: false,
             keep_study_controls: false,
+            network_previews: true,
             follow: false,
             loop_video: true,
             show_ab: true,

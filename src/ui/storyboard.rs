@@ -8,7 +8,7 @@ use std::{
     fs::{self, File},
     hash::{Hash, Hasher},
     io::Write,
-    os::unix::fs::MetadataExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -37,7 +37,14 @@ impl Storyboard {
         self.track
     }
 
-    pub fn start(file: PathBuf, track: u32, origin: f64, duration: f64, ctx: Context) -> Self {
+    pub fn start(
+        file: PathBuf,
+        track: u32,
+        origin: f64,
+        duration: f64,
+        generate: bool,
+        ctx: Context,
+    ) -> Self {
         let interval = (duration / FRAMES as f64).max(5.0);
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
@@ -60,6 +67,9 @@ impl Storyboard {
                     ctx.request_repaint();
                     return;
                 }
+            }
+            if !generate || stop.load(Ordering::Relaxed) {
+                return;
             }
             let mut raw = Vec::new();
             let mut count = 0;
@@ -145,13 +155,79 @@ fn cache_directory() -> Option<PathBuf> {
     Some(root.join("rivplayer/previews/v1"))
 }
 
+// KDE gives each KIO-FUSE mount a session-specific directory and inode.
+fn kio_smb_path(file: &Path) -> Option<&Path> {
+    let mut parts = file.strip_prefix("/run/user").ok()?.components();
+    parts.next()?;
+    let mount = parts.next()?.as_os_str().as_encoded_bytes();
+    if !mount.starts_with(b"kio-fuse-") {
+        return None;
+    }
+    parts.as_path().strip_prefix("smb").ok()
+}
+
+pub fn is_network_file(file: &Path) -> bool {
+    // Mountinfo is local even when the server is asleep. Match the deepest
+    // mount so local files nested beneath a network mount keep local behavior.
+    let Ok(mounts) = fs::read("/proc/self/mountinfo") else {
+        return kio_smb_path(file).is_some();
+    };
+    let mut escaped = Vec::new();
+    for &byte in file.as_os_str().as_encoded_bytes() {
+        match byte {
+            b' ' => escaped.extend_from_slice(br"\040"),
+            b'\t' => escaped.extend_from_slice(br"\011"),
+            b'\n' => escaped.extend_from_slice(br"\012"),
+            b'\\' => escaped.extend_from_slice(br"\134"),
+            _ => escaped.push(byte),
+        }
+    }
+    let path = Path::new(std::ffi::OsStr::from_bytes(&escaped));
+    mounts
+        .split(|&b| b == b'\n')
+        .filter_map(|line| {
+            let mut fields = line.split(|&b| b == b' ');
+            let mount = Path::new(std::ffi::OsStr::from_bytes(fields.nth(4)?));
+            let relative = path.strip_prefix(mount).ok()?;
+            fields.find(|&field| field == b"-")?;
+            let remote = match fields.next()? {
+                b"cifs" | b"smb3" | b"smbfs" | b"nfs" | b"nfs4" | b"ceph" | b"fuse.sshfs"
+                | b"fuse.rclone" | b"fuse.davfs" => true,
+                b"fuse.kio-fuse" => !relative.starts_with("file"),
+                b"fuse.gvfsd-fuse" => relative.components().next().is_some_and(|c| {
+                    let name = c.as_os_str().as_encoded_bytes();
+                    [
+                        b"smb-share:".as_slice(),
+                        b"sftp:",
+                        b"ftp:",
+                        b"dav:",
+                        b"davs:",
+                        b"afp-volume:",
+                        b"nfs:",
+                    ]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+                }),
+                _ => false,
+            };
+            Some((mount.as_os_str().len(), remote))
+        })
+        .max_by_key(|&(depth, _)| depth)
+        .is_some_and(|(_, remote)| remote)
+}
+
 fn cache_path(file: &Path, track: u32, origin: f64, duration: f64) -> Option<PathBuf> {
     let meta = file.metadata().ok()?;
     let mut h = DefaultHasher::new();
+    if let Some(remote) = kio_smb_path(file) {
+        "smb".hash(&mut h);
+        remote.hash(&mut h);
+    } else {
+        file.hash(&mut h);
+        meta.dev().hash(&mut h);
+        meta.ino().hash(&mut h);
+    }
     (
-        file,
-        meta.dev(),
-        meta.ino(),
         meta.len(),
         meta.modified().ok()?,
         track,
@@ -275,6 +351,7 @@ mod tests {
                 track,
                 info.start,
                 duration,
+                true,
                 Context::default(),
             );
             let first = board.receiver.recv_timeout(Duration::from_secs(30))?;

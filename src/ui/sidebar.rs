@@ -37,6 +37,13 @@ struct PlaylistNameEdit {
     playlist: Option<i64>,
 }
 
+#[derive(Default)]
+struct WordEdit {
+    word: String,
+    meaning: String,
+    sentence: String,
+}
+
 pub struct Sidebar {
     pub open: bool,
     pub db: Library,
@@ -49,6 +56,7 @@ pub struct Sidebar {
     rows: Rows,
     dirty: bool,
     name_edit: Option<PlaylistNameEdit>,
+    word_edit: Option<WordEdit>,
     edit_focused: bool,
     queue_availability: Option<(QueueItem, u64, (bool, bool))>,
     reveal_error: (mpsc::Sender<String>, mpsc::Receiver<String>),
@@ -71,6 +79,7 @@ impl Sidebar {
             rows: Rows::new(ctx),
             dirty: true,
             name_edit: None,
+            word_edit: None,
             edit_focused: false,
             queue_availability: None,
             reveal_error: mpsc::channel(),
@@ -299,23 +308,36 @@ impl Sidebar {
                 }
                 if self.tab == Tab::Words {
                     self.rows.cancel();
+                    self.word_editor(ui);
                     if self.words.is_empty() {
-                        ui.weak("Right-click an English subtitle word in Language learning to save it here.");
+                        ui.weak("Add a word here or right-click an English subtitle word in Language learning.");
                     }
+                    let mut remove = None;
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         let mut previous = ("","");
                         for (word, meaning, sentence) in &self.words {
                             if word != previous.0 {
                                 ui.separator();
-                                ui.strong(word);
+                                if super::study::saved_word_heading(ui, word, meaning) {
+                                    remove = Some(word.clone());
+                                }
                             }
                             if (word.as_str(), meaning.as_str()) != previous {
                                 ui.label(meaning);
                                 previous = (word,meaning);
                             }
-                            ui.label(egui::RichText::new(sentence).italics());
+                            if !sentence.is_empty() {
+                                ui.label(egui::RichText::new(sentence).italics());
+                            }
                         }
                     });
+                    if let Some(word) = remove {
+                        match self.db.delete_word(&word) {
+                            Ok(()) => self.words.retain(|(saved, _, _)| saved != &word),
+                            Err(err) => self.error = Some(format!("{err:#}")),
+                        }
+                        ui.ctx().request_repaint();
+                    }
                     return None;
                 }
                 if self.entries.is_empty() {
@@ -491,6 +513,106 @@ impl Sidebar {
         add_files.then_some(Action::AddFiles)
     }
 
+    fn word_editor(&mut self, ui: &mut egui::Ui) {
+        let focus = ui.button("Add word").clicked();
+        if focus {
+            self.word_edit.get_or_insert_with(WordEdit::default);
+            super::study::warm_dictionary();
+        }
+        let Some(edit) = &mut self.word_edit else {
+            return;
+        };
+        let input = ui.add(
+            egui::TextEdit::singleline(&mut edit.word)
+                .id_salt("new-study-word")
+                .hint_text("English word or expression")
+                .desired_width(f32::INFINITY),
+        );
+        if focus {
+            input.request_focus();
+        }
+        self.edit_focused |= input.has_focus();
+        if input.changed() {
+            let entry = super::study::word_meanings(&edit.word).first().copied();
+            edit.meaning = entry.map_or("", |entry| entry.0).into();
+            edit.sentence = entry.map_or("", |entry| entry.1).into();
+        }
+        let word = edit
+            .word
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase()
+            .replace('’', "'");
+        let meanings = super::study::word_meanings(&word);
+        if meanings.len() > 1 {
+            egui::ComboBox::from_id_salt("new-study-word-meaning")
+                .selected_text("Dictionary meanings")
+                .width(ui.available_width())
+                .show_ui(ui, |ui| {
+                    for (meaning, sentence) in &meanings {
+                        if ui
+                            .selectable_label(edit.meaning == *meaning, *meaning)
+                            .clicked()
+                        {
+                            edit.meaning = (*meaning).into();
+                            edit.sentence = (*sentence).into();
+                        }
+                    }
+                });
+        }
+        let translation = ui.add(
+            egui::TextEdit::singleline(&mut edit.meaning)
+                .hint_text("Translation")
+                .desired_width(f32::INFINITY),
+        );
+        self.edit_focused |= translation.has_focus();
+        if !word.is_empty() {
+            if let Some(reading) = super::study::pronunciation(&word, &edit.meaning) {
+                ui.label(egui::RichText::new(reading).font(egui::FontId::new(
+                    15.,
+                    egui::FontFamily::Name("Study phonetics".into()),
+                )));
+            } else {
+                ui.weak("No local transcription available");
+            }
+        }
+        let sentence = ui.add(
+            egui::TextEdit::singleline(&mut edit.sentence)
+                .hint_text("Example (optional)")
+                .desired_width(f32::INFINITY),
+        );
+        self.edit_focused |= sentence.has_focus();
+        let valid = !word.is_empty() && !edit.meaning.trim().is_empty();
+        let (save, cancel) = ui
+            .horizontal(|ui| {
+                (
+                    ui.add_enabled(valid, egui::Button::new("Save word"))
+                        .clicked(),
+                    ui.button("Cancel").clicked(),
+                )
+            })
+            .inner;
+        if cancel {
+            self.word_edit = None;
+        } else if save {
+            match self
+                .db
+                .save_word(&word, edit.meaning.trim(), edit.sentence.trim())
+            {
+                Ok(()) => {
+                    self.word_edit = None;
+                    self.dirty = true;
+                    if let Err(err) = self.refresh() {
+                        self.error = Some(format!("{err:#}"));
+                    }
+                }
+                Err(err) => self.error = Some(format!("{err:#}")),
+            }
+        }
+        ui.separator();
+    }
+
     fn playlist_name_editor(&mut self, ui: &mut egui::Ui, focus: bool) {
         let Some(edit) = &mut self.name_edit else {
             return;
@@ -535,5 +657,72 @@ impl Sidebar {
             }
             self.record(result);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manual_word_form_saves_into_queue_and_requires_translation() -> Result<()> {
+        for meaning in ["", "  свой перевод  "] {
+            let ctx = egui::Context::default();
+            let mut sidebar = Sidebar::new(ctx.clone(), Library::temporary()?, None)?;
+            sidebar.tab = Tab::Words;
+            sidebar.word_edit = Some(WordEdit {
+                word: "  Xqzzt  ".into(),
+                meaning: meaning.into(),
+                sentence: String::new(),
+            });
+            let mut point = egui::pos2(0., 0.);
+            for pressed in [None, Some(true), Some(false)] {
+                let mut input = egui::RawInput::default();
+                if let Some(pressed) = pressed {
+                    input.events.push(egui::Event::PointerMoved(point));
+                    input.events.push(egui::Event::PointerButton {
+                        pos: point,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let mut output = ctx.run_ui(input, |root| {
+                    root.scope_builder(
+                        egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+                            egui::pos2(0., 0.),
+                            egui::vec2(320., 500.),
+                        )),
+                        |ui| sidebar.word_editor(ui),
+                    );
+                });
+                output.textures_delta.clear();
+                if pressed.is_none() {
+                    let button = output
+                        .shapes
+                        .iter()
+                        .find_map(|shape| match &shape.shape {
+                            egui::Shape::Text(text) if text.galley.job.text == "Save word" => {
+                                Some(text)
+                            }
+                            _ => None,
+                        })
+                        .expect("Save word button");
+                    point = button.pos + button.galley.size() / 2.;
+                }
+            }
+            if meaning.is_empty() {
+                assert!(sidebar.db.words()?.is_empty());
+                assert!(sidebar.word_edit.is_some());
+            } else {
+                assert_eq!(
+                    sidebar.db.words()?,
+                    vec![("xqzzt".into(), "свой перевод".into(), String::new())]
+                );
+                assert_eq!(sidebar.words, sidebar.db.words()?);
+                assert!(sidebar.word_edit.is_none());
+            }
+        }
+        Ok(())
     }
 }

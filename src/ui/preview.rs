@@ -19,7 +19,7 @@ use rivplayer::{
 
 const MAX_CACHED: usize = 48;
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(48);
-const RETARGET_AFTER: Duration = Duration::from_millis(160);
+const RETRY_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Clone, PartialEq, Eq)]
 struct Key {
@@ -38,14 +38,15 @@ impl Key {
 struct Request {
     key: Key,
     cancelled: Arc<AtomicBool>,
-    started: Instant,
+    tolerance: Duration,
+    network_file: bool,
 }
 
 pub struct Preview {
     tx: Sender<Request>,
     pending: Receiver<Request>,
     result: Receiver<(Request, Option<ColorImage>)>,
-    cache: VecDeque<(Key, Option<TextureHandle>)>,
+    cache: VecDeque<(Key, TextureHandle)>,
     requested: Option<Request>,
     next_sample: Option<Instant>,
 }
@@ -65,11 +66,13 @@ impl Preview {
                 if cancelled.load(Ordering::Relaxed) {
                     continue;
                 }
-                let frame = engine::preview(
+                let frame = engine::hover_preview(
                     &LocalFile(key.file.clone()),
                     key.tenth as f64 / 10.0,
                     key.track,
                     cancelled,
+                    request.tolerance,
+                    request.network_file,
                 )
                 .ok()
                 .flatten()
@@ -117,6 +120,7 @@ impl Preview {
         track: Option<u32>,
         time: f64,
         tolerance: f64,
+        network_file: bool,
     ) -> Option<TextureHandle> {
         let key = Key {
             file: file.to_owned(),
@@ -137,28 +141,24 @@ impl Preview {
                 .is_some_and(|request| Arc::ptr_eq(&request.cancelled, &finished.cancelled))
             {
                 self.requested = None;
-                let texture = frame
-                    .map(|image| ctx.load_texture("seek-frame", image, TextureOptions::LINEAR));
-                self.cache.push_front((finished.key, texture));
-                self.cache.truncate(MAX_CACHED);
+                if let Some(image) = frame {
+                    let texture = ctx.load_texture("seek-frame", image, TextureOptions::LINEAR);
+                    self.cache.push_front((finished.key, texture));
+                    self.cache.truncate(MAX_CACHED);
+                } else if finished.key == key {
+                    self.next_sample = Some(Instant::now() + RETRY_DELAY);
+                }
             }
         }
         if let Some(position) = self.cache.iter().position(|(cached, _)| *cached == key) {
             let cached = self.cache.remove(position).unwrap();
             let texture = cached.1.clone();
             self.cache.push_front(cached);
-            return texture;
+            return Some(texture);
         }
         let max_gap = (tolerance * 10.0).ceil() as u64;
-        if let Some(request) = &self.requested
-            && request.key.tenth.abs_diff(key.tenth) > max_gap
-        {
-            if let Some(wait) = RETARGET_AFTER.checked_sub(request.started.elapsed()) {
-                ctx.request_repaint_after(wait);
-            } else {
-                self.cancel_request();
-            }
-        }
+        // Let one seek finish even if the pointer moves. The next request samples
+        // the latest position, without queuing every intervening mouse event.
         if self.requested.is_none() {
             let now = Instant::now();
             if let Some(wait) = self
@@ -170,7 +170,8 @@ impl Preview {
                 let request = Request {
                     key: key.clone(),
                     cancelled: Arc::new(AtomicBool::new(false)),
-                    started: now,
+                    tolerance: Duration::from_secs_f64(tolerance),
+                    network_file,
                 };
                 if self.tx.try_send(request.clone()).is_ok() {
                     self.requested = Some(request);
@@ -183,7 +184,7 @@ impl Preview {
             .filter_map(|(cached, texture)| {
                 let gap = cached.tenth.abs_diff(key.tenth);
                 if cached.same_track(&key) && gap <= max_gap {
-                    texture.as_ref().map(|texture| (gap, texture))
+                    Some((gap, texture))
                 } else {
                     None
                 }
@@ -348,12 +349,12 @@ mod tests {
         let (mut preview, ready) = preview_without_worker();
         let ctx = Context::default();
         let file = Path::new("sample.mp4");
-        assert!(preview.get(&ctx, file, Some(0), 1.0, 0.4).is_none());
+        assert!(preview.get(&ctx, file, Some(0), 1.0, 0.4, false).is_none());
         let first = preview
             .pending
             .try_recv()
             .expect("the first request starts immediately");
-        assert!(preview.get(&ctx, file, Some(0), 1.1, 0.4).is_none());
+        assert!(preview.get(&ctx, file, Some(0), 1.1, 0.4, false).is_none());
         assert!(!first.cancelled.load(Ordering::Relaxed));
         assert!(preview.pending.is_empty());
         ready
@@ -363,9 +364,9 @@ mod tests {
             ))
             .unwrap();
         preview.next_sample = None;
-        assert!(preview.get(&ctx, file, Some(0), 1.2, 0.4).is_some());
+        assert!(preview.get(&ctx, file, Some(0), 1.2, 0.4, false).is_some());
         assert_eq!(preview.pending.try_recv().unwrap().key.tenth, 12);
-        assert!(preview.get(&ctx, file, Some(1), 1.2, 0.4).is_none());
+        assert!(preview.get(&ctx, file, Some(1), 1.2, 0.4, false).is_none());
     }
 
     #[test]
@@ -373,13 +374,13 @@ mod tests {
         let (mut preview, ready) = preview_without_worker();
         let ctx = Context::default();
         let file = Path::new("sample.mp4");
-        preview.get(&ctx, file, Some(0), 1.0, 0.4);
+        preview.get(&ctx, file, Some(0), 1.0, 0.4, false);
         let cancelled = preview.pending.try_recv().unwrap();
         preview.cancel();
-        preview.get(&ctx, file, Some(0), 1.0, 0.4);
+        preview.get(&ctx, file, Some(0), 1.0, 0.4, false);
         let current = preview.pending.try_recv().unwrap();
         ready.send((cancelled, None)).unwrap();
-        preview.get(&ctx, file, Some(0), 1.0, 0.4);
+        preview.get(&ctx, file, Some(0), 1.0, 0.4, false);
         assert!(preview.cache.is_empty());
         assert!(Arc::ptr_eq(
             &preview.requested.as_ref().unwrap().cancelled,

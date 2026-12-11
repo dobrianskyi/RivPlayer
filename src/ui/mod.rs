@@ -330,6 +330,7 @@ struct App {
     playback_cue: Option<PlaybackCue>,
     preview: Preview,
     storyboard: Option<storyboard::Storyboard>,
+    network_file: bool,
     path: Option<PathBuf>,
     queued: Option<QueueItem>,
     saved_at: Instant,
@@ -374,6 +375,16 @@ impl App {
             .entry(FontFamily::Proportional)
             .or_default()
             .insert(0, "Roboto".to_owned());
+        fonts.font_data.insert(
+            "Study phonetics".into(),
+            Arc::new(FontData::from_static(include_bytes!(
+                "../../assets/study-phonetics.ttf"
+            ))),
+        );
+        fonts.families.insert(
+            FontFamily::Name("Study phonetics".into()),
+            vec!["Study phonetics".into(), "Roboto".into()],
+        );
         cc.egui_ctx.set_fonts(fonts);
         let mut visuals = egui::Visuals::dark();
         visuals.window_fill = PANEL_BACKGROUND;
@@ -462,6 +473,7 @@ impl App {
             layout: Layout::new(cc.winit_window().map(Arc::as_ref)),
             playback_cue: None,
             storyboard: None,
+            network_file: false,
             preview: Preview::new(cc.egui_ctx.clone()),
             path: None,
             queued: None,
@@ -565,6 +577,7 @@ impl App {
         self.variants = Default::default();
         self.storyboard = None;
         self.preview.invalidate(&path);
+        self.network_file = storyboard::is_network_file(&path);
         self.path = Some(path.clone());
         self.media_generation = self.media_generation.wrapping_add(1);
         self.learning =
@@ -1610,6 +1623,7 @@ impl App {
             return;
         };
         let prior = self.mouse;
+        let network_previews = self.playback.network_previews;
         let clock_size = self.playback.time.clock_size;
         let translation_enabled = self.playback.translation_enabled;
         let mut hardware_acceleration = self.hardware_acceleration;
@@ -1624,6 +1638,7 @@ impl App {
                 mouse: &mut self.mouse,
                 clock_size: &mut self.playback.time.clock_size,
                 translation_enabled: &mut self.playback.translation_enabled,
+                network_previews: &mut self.playback.network_previews,
                 hardware_acceleration: &mut hardware_acceleration,
                 software_rendering: self.software_rendering,
                 clock: &mut self.clock,
@@ -1640,7 +1655,11 @@ impl App {
             self.translator.clear();
             self.translator.stop();
         }
-        if self.playback.time.clock_size != clock_size
+        if network_previews != self.playback.network_previews && self.network_file {
+            self.storyboard = None;
+        }
+        if network_previews != self.playback.network_previews
+            || self.playback.time.clock_size != clock_size
             || self.playback.translation_enabled != translation_enabled
         {
             self.save_playback_preferences();
@@ -2380,19 +2399,23 @@ impl App {
                 .as_ref()
                 .and_then(|info| info.current_video);
             let tolerance = (duration * 20.0 / f64::from(track.width())).clamp(0.35, 8.0);
-            let image =
-                if let Some(file) = self.path.as_ref().filter(|_| {
-                    key.is_some() && !self.player.is_loading() && self.wheel_seek.is_none()
-                }) {
-                    self.storyboard
-                        .as_mut()
-                        .filter(|board| Some(board.track()) == key)
-                        .and_then(|board| board.image(ui.ctx(), time))
-                        .or_else(|| self.preview.get(ui.ctx(), file, key, time, tolerance))
-                } else {
-                    self.preview.cancel();
-                    None
-                };
+            let image = if let Some(file) = self
+                .path
+                .as_ref()
+                .filter(|_| key.is_some() && !self.player.is_loading() && self.wheel_seek.is_none())
+            {
+                self.storyboard
+                    .as_mut()
+                    .filter(|board| Some(board.track()) == key)
+                    .and_then(|board| board.image(ui.ctx(), time))
+                    .or_else(|| {
+                        self.preview
+                            .get(ui.ctx(), file, key, time, tolerance, self.network_file)
+                    })
+            } else {
+                self.preview.cancel();
+                None
+            };
             let height = if image.is_some() { 121.0_f32 } else { 26.0 }
                 .min(rect.height() - SEEK_OFFSET - 12.0);
             let width = if image.is_some() { 186.0 } else { 72.0 };
@@ -3342,6 +3365,7 @@ impl eframe::App for App {
                 track,
                 info.start,
                 duration,
+                !self.network_file || self.playback.network_previews,
                 ctx.clone(),
             ));
         }

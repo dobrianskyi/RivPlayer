@@ -32,6 +32,7 @@ pub struct Inputs<'a> {
     pub mouse: &'a mut MouseSettings,
     pub clock_size: &'a mut ClockSize,
     pub translation_enabled: &'a mut bool,
+    pub network_previews: &'a mut bool,
     pub hardware_acceleration: &'a mut bool,
     pub software_rendering: bool,
     pub clock: &'a mut Clock,
@@ -152,6 +153,13 @@ fn show_general(ui: &mut egui::Ui, inputs: &mut Inputs<'_>) {
         ui.selectable_value(inputs.translation_enabled, true, "Enabled");
         ui.selectable_value(inputs.translation_enabled, false, "Disabled");
     });
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Generate previews for network files");
+        ui.selectable_value(inputs.network_previews, true, "On");
+        ui.selectable_value(inputs.network_previews, false, "Off");
+    });
+    ui.weak("Build the full timeline preview cache in the background.");
     ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
         ui.label("Hardware acceleration");

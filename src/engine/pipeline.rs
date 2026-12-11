@@ -262,6 +262,30 @@ pub fn sample_preview(
     video: Option<u32>,
     cancel: &AtomicBool,
 ) -> Result<(Option<f64>, Option<TimedPicture>)> {
+    preview_with_tolerance(source, position, video, cancel, Duration::ZERO, false)
+}
+
+/// A nearby frame is sufficient for the seek bar while the storyboard is being built.
+pub fn hover_preview(
+    source: &dyn MediaSource,
+    position: f64,
+    video: Option<u32>,
+    cancel: &AtomicBool,
+    tolerance: Duration,
+    indexed_only: bool,
+) -> Result<Option<TimedPicture>> {
+    preview_with_tolerance(source, position, video, cancel, tolerance, indexed_only)
+        .map(|(_, frame)| frame)
+}
+
+fn preview_with_tolerance(
+    source: &dyn MediaSource,
+    position: f64,
+    video: Option<u32>,
+    cancel: &AtomicBool,
+    tolerance: Duration,
+    indexed_only: bool,
+) -> Result<(Option<f64>, Option<TimedPicture>)> {
     let mut frame = None;
     let mut duration = None;
     let options = Options {
@@ -275,7 +299,10 @@ pub fn sample_preview(
         None,
         options,
         cancel,
-        DecodeTracks::Preview,
+        DecodeTracks::Preview {
+            tolerance,
+            indexed_only,
+        },
         false,
         &mut |event| {
             match event {
@@ -295,7 +322,10 @@ pub fn sample_preview(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DecodeTracks {
     Playback,
-    Preview,
+    Preview {
+        tolerance: Duration,
+        indexed_only: bool,
+    },
     Audio,
 }
 
@@ -331,7 +361,7 @@ fn decode(
     load_sidecar: bool,
     emit: &mut dyn FnMut(Event) -> bool,
 ) -> Result<()> {
-    let video_only = decode_tracks == DecodeTracks::Preview;
+    let video_only = matches!(decode_tracks, DecodeTracks::Preview { .. });
     let audio_only = decode_tracks == DecodeTracks::Audio;
     let preview_deadline = video_only.then(|| Instant::now() + Duration::from_secs(4));
     let ctx = source::runtime();
@@ -471,6 +501,10 @@ fn decode(
         Some((track, decoder)) => (Some(track), Some(decoder)),
         None => (None, None),
     };
+    let matroska_audio = external.as_ref().map_or_else(
+        || demux.format_name() == "matroska",
+        |external| external.demux.format_name() == "matroska",
+    );
     let external_track = external.as_ref().map(|external| external.track.clone());
     let audio = audio.filter(|_| !video_only && external_track.is_none());
     let selected_audio = external_track.as_ref().or(audio);
@@ -511,6 +545,15 @@ fn decode(
             && matches!(demux.seek_to(main.index, ticks), Ok(actual) if actual < ticks || (!flv && actual == ticks))
         {
             initial_packets.clear();
+        } else if matches!(
+            decode_tracks,
+            DecodeTracks::Preview {
+                indexed_only: true,
+                ..
+            }
+        ) {
+            // A hover on a remote file must not trigger a scan from the beginning.
+            return Ok(());
         } else {
             demux = source.open_demuxer(&ctx)?;
             demux.set_active_streams(&active);
@@ -614,12 +657,17 @@ fn decode(
             return Ok(());
         }
     }
+    let video_target = match decode_tracks {
+        DecodeTracks::Preview { tolerance, .. } => (target - tolerance.as_secs_f64()).max(0.0),
+        _ => target,
+    };
     let video_step = video
         .and_then(|s| s.params.frame_rate)
         .filter(|r| r.num > 0 && r.den > 0)
         .map_or(1.0 / 30.0, |r| r.den as f64 / r.num as f64);
     let mut last_video = None;
     let mut audio_end = None;
+    let mut previous_block_time = None;
     let mut prior_frame: Option<TimedPicture> = None;
     let mut has_video = false;
     let mut has_audio = false;
@@ -681,14 +729,14 @@ fn decode(
                 );
                 last_video = Some(time);
                 let timed = TimedPicture { time, picture };
-                if time + 0.001 < target {
+                if time + 0.001 < video_target {
                     prior_frame = Some(timed);
                     continue;
                 }
                 if let Some(mut prior) = prior_frame.take()
-                    && time > target + 0.001
+                    && time > video_target + 0.001
                 {
-                    prior.time = target;
+                    prior.time = video_target;
                     if !emit(Event::Video(prior)) {
                         return Ok(());
                     }
@@ -737,8 +785,19 @@ fn decode(
             } else {
                 start
             };
-            let mut time =
-                packet_time(&packet).map_or_else(|| audio_end.unwrap_or(0.0), |v| v - origin);
+            let mut timestamp = packet_time(&packet);
+            if matroska_audio && packet.duration.unwrap_or(0) == 0 {
+                // In a lace without BlockDuration, the demuxer repeats the block
+                // timestamp on every frame. Only the first frame starts there.
+                let repeated = timestamp == previous_block_time;
+                previous_block_time = timestamp;
+                if repeated {
+                    timestamp = None;
+                }
+            } else {
+                previous_block_time = None;
+            }
+            let mut time = timestamp.map_or_else(|| audio_end.unwrap_or(0.0), |v| v - origin);
             // Millisecond container timestamps round audio packet boundaries.
             if let Some(end) = audio_end
                 && (time - end).abs() <= 0.003
@@ -1001,6 +1060,42 @@ mod tests {
     use super::*;
     use crate::source::LocalFile;
     use std::path::PathBuf;
+
+    #[test]
+    fn matroska_laces_keep_all_audio_frames_and_the_gap_between_blocks() -> Result<()> {
+        // Two fixed-size laces, each carrying three 10 ms mono PCM frames.
+        let file = LocalFile(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/laced-pcm.mkv"),
+        );
+        let mut intervals = Vec::new();
+        decode_audio(
+            &file,
+            None,
+            Options::default(),
+            &AtomicBool::new(false),
+            |event| {
+                if let Event::Audio(chunk) = event {
+                    intervals.push((
+                        (1000. * chunk.time).round() as u32,
+                        (1000. * chunk.end()).round() as u32,
+                    ));
+                }
+                true
+            },
+        )?;
+        assert_eq!(
+            intervals,
+            [
+                (0, 10),
+                (10, 20),
+                (20, 30),
+                (100, 110),
+                (110, 120),
+                (120, 130)
+            ]
+        );
+        Ok(())
+    }
 
     #[test]
     #[ignore = "run scripts/check-containers.sh to fetch the public video fixture"]
