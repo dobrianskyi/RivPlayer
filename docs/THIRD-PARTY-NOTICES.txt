@@ -12645,14 +12645,19 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-Study dictionary (assets/study.tsv and assets/study-ipa.tsv)
+Study dictionary (assets/dictionary.sqlite3.gz, shared with VocabularyTrainer)
 English-Russian FreeDict/WikDict, edition 2025.11.23, maintained by Karl Bartel.
 Wiktionary contributors via DBnary and WikDict. Adapted into a compact index
-with selected Russian translations and IPA pronunciations. Missing IPA entries
-were transcribed offline with eSpeak NG (en-gb). Dictionary data licensed CC BY-SA 3.0.
+with selected Russian translations, IPA pronunciations and approximate
+Russian-letter reading hints. Missing IPA entries were transcribed offline with
+eSpeak NG (en-gb). Dictionary data licensed CC BY-SA 3.0.
 https://download.freedict.org/dictionaries/eng-rus/2025.11.23/
 https://creativecommons.org/licenses/by-sa/3.0/
-English usage examples and irregular forms are adapted from Princeton WordNet.
+Russian word forms: OpenCorpora via pymorphy3-dicts-ru, CC BY-SA 3.0.
+https://opencorpora.org/dict.php
+The English–Russian example pairs are written for VocabularyTrainer
+(https://github.com/dobrianskyi/VocabularyTrainer).
+Irregular English word forms are adapted from Princeton WordNet.
 WordNet Release 3.0
 
 This software and database is being provided to you, the LICENSEE, by
@@ -12685,9 +12690,6 @@ and/or database.  Title to copyright in this software, database and
 any associated documentation shall at all times remain with
 Princeton University and LICENSEE agrees to preserve same.
 
-Additional English usage examples are from the Tatoeba English CC0 export.
-https://downloads.tatoeba.org/exports/per_language/eng/eng_sentences_CC0.tsv.bz2
-
 Mozilla Firefox Translations
 The Mozilla translation worker, Bergamot JavaScript/Wasm and the English–
 Russian and Russian–English models are bundled locally in mozilla/.
@@ -12697,11 +12699,13 @@ The pinned files, source URLs and SHA-256 digests are listed in
 assets/mozilla/downloads.txt. See mozilla/MPL-2.0.txt for the license.
 Node.js and its included third-party notices are in mozilla/node-LICENSE.
 
-English frequency bands (assets/english-frequency.txt)
+English frequency bands (the frequency table of assets/dictionary.sqlite3.gz)
 Derived from FrequencyWords by Hermit Dave, English OpenSubtitles 2018 list.
-Source: https://github.com/hermitdave/FrequencyWords/blob/525f9b560de45753a5ea01069454e72e9aa541c6/content/2018/en/en_50k.txt
+Source: https://github.com/hermitdave/FrequencyWords/tree/525f9b560de45753a5ea01069454e72e9aa541c6/content/2018/en
 Corpus: https://opus.nlpl.eu/OpenSubtitles2018.php
-Adaptation: retained the first 5,000 alphabetic English entries (including apostrophe forms) in source order, omitting counts.
+Adaptation: VocabularyTrainer's 10,099-word learner list; frequencies of unambiguous
+word forms are summed under their headword, and subtitle fragments, interjections,
+profanity, names and brands are removed (scripts/build-frequency.py there).
 This adapted list is licensed under CC BY-SA 4.0: https://creativecommons.org/licenses/by-sa/4.0/
 
 Study pronunciation font (DejaVu Sans subset, assets/study-phonetics.ttf)

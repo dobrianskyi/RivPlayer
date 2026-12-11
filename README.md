@@ -7,7 +7,7 @@ RivPlayer is a native Linux video player written in Rust for local MP4, MKV, Web
 - **Translate an English subtitle track into Russian.** Turn on **Language learning** and choose **Translate track locally · Mozilla**. Read the English line with its Russian translation underneath. Translated lines become available as the job progresses. RivPlayer saves progress beside the video so an interrupted translation can resume.
 - **Generate subtitles from speech.** For a video without a subtitle track, open **CC → Generate subtitles…** and select an installed speech model. Choose English for English speech, Russian for Russian speech, or multilingual for a supported language. You can then translate a generated English track with Mozilla.
 - **Compare two translations of one line.** Add Hy-MT to switch the current Russian line between Mozilla and Hy-MT above the subtitles. Moving to another line returns to Mozilla. Phrase translations are stored beside the video, and completed translated tracks are saved as SRT files.
-- **Study words and replay dialogue.** Hover over an English word for its Russian meaning, part of speech and English usage examples. Right-click to save it with the sentence to **Words**. Color words by frequency, analyze the whole track, slow playback, or loop a line or an A–B range.
+- **Study words and replay dialogue.** Hover over an English word for its Russian meaning, part of speech, pronunciation with a Russian-letter reading and English–Russian examples. Right-click to save it with the sentence to **Words**. Color words by frequency, analyze the whole track, slow playback, or loop a line or an A–B range.
 
 In the current source build, **Language learning → Frequency analyzer → Show frequency color legend** remembers the legend’s visibility for each video.
 
@@ -33,7 +33,7 @@ You can combine options, for example `bash install-rivplayer.sh --model english 
 
 ![English and Russian subtitles with frequency colors, the legend and replay controls](docs/screenshots/language-learning.png)
 
-**Offline word card.** Hovering over *powerful* shows its frequency band, its part of speech, Russian meanings and an English example.
+**Offline word card.** Hovering over *powerful* shows its frequency band, IPA with a Russian-letter reading, its part of speech, Russian meanings and authored English–Russian examples.
 
 ![The dictionary card for powerful in the subtitle line](docs/screenshots/word-card.png)
 
@@ -223,8 +223,11 @@ on by default in Language learning, so the subtitle position stays steady.
 RivPlayer remembers whether Language learning is enabled separately for each video.
 
 Hover over an English word or expression for its Russian meanings, part of
-speech and usage. The bundled FreeDict/WikDict index includes examples from
-WordNet and Tatoeba and shows the current subtitle as context. Green marks nouns,
+speech, IPA with a Russian-letter reading (/bɪɡ/ · биг) and English–Russian
+examples. The bundled dictionary is the same SQLite database as VocabularyTrainer's
+(FreeDict/WikDict meanings and authored example pairs; no Tatoeba); it is unpacked
+once into `~/.local/share/rivplayer/` and refreshed with `scripts/update-dictionary.sh`.
+The current subtitle is shown as context. Green marks nouns,
 red verbs, gold adjectives and purple multiword entries. Right-click an entry
 to save its translation and the subtitle in **Words**.
 
@@ -249,7 +252,7 @@ Drop files or folders onto the open **Favorites** tab to add media. Folders
 are scanned recursively, and existing favorites keep their order.
 
 **Language learning → Frequency analyzer** colors English words by their rank in
-the bundled OpenSubtitles 2018 frequency list. Word colors default to off for
+the bundled OpenSubtitles 2018 learner list (shared with VocabularyTrainer). Word colors default to off for
 each video. Select **Analyze all subtitles** for counts and percentages across
 the English text of the selected track. Repeated words count each time.
 The suggested learner level is a vocabulary-only heuristic based on the smallest

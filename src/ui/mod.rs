@@ -2,6 +2,7 @@ mod components;
 mod controls;
 mod cue_variants;
 mod dialogs;
+mod dictionary;
 mod file_manager;
 mod frequency;
 mod layout;

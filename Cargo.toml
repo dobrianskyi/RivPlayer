@@ -18,6 +18,7 @@ crossbeam-channel = "0.5"
 eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
 libc = "0.2"
 miniz_oxide = "0.9"
+flate2 = "1"
 libbitsub-core = "1.13.2"
 opus-decoder = "0.1.1"
 oxideav-ac3 = "0.0.12"
@@ -30,7 +31,7 @@ oxideav-mpeg12video = "0.0.14"
 oxideav-mpeg4video = "0.1.10"
 oxideav-ogg = "0.1.9"
 oxideav-theora = "0.0.12"
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled", "serialize"] }
 serde_json = "1"
 rustix = { version = "1.1", features = ["pty"] }
 oxideav-core = "0.1.43"

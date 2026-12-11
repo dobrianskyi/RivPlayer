@@ -2725,6 +2725,7 @@ dependencies = [
  "cpal",
  "crossbeam-channel",
  "eframe",
+ "flate2",
  "libbitsub-core",
  "libc",
  "miniz_oxide 0.9.1",

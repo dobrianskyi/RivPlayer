@@ -12,24 +12,51 @@ pub const BANDS: [(&str, Color32); 6] = [
     ("Outside top 5,000", Color32::from_rgb(255, 146, 180)),
 ];
 
+/// Band of each word of the shared learner list (10,099 words); words
+/// beyond 5,000 share the last band with words outside the list.
 static INDEX: LazyLock<HashMap<&'static str, usize>> = LazyLock::new(|| {
-    include_str!("../../assets/english-frequency.txt")
-        .lines()
+    super::dictionary::rows::<1>("SELECT word FROM frequency ORDER BY rank")
+        .into_iter()
         .enumerate()
-        .map(|(rank, word)| (word, rank / 1000))
+        .map(|(rank, [word])| (word, (rank / 1000).min(BANDS.len() - 1)))
+        .collect()
+});
+
+/// Forms counted under a list headword (went -> go, shoes -> shoe).
+static ALIASES: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
+    super::dictionary::rows::<2>("SELECT form,base FROM frequency_aliases")
+        .into_iter()
+        .map(|[form, base]| (form, base))
         .collect()
 });
 
 fn band(word: &str) -> usize {
     let word = word.to_lowercase().replace('’', "'");
-    if let Some(&group) = INDEX.get(word.as_str()) {
+    let find = |word: &str| {
+        INDEX
+            .get(word)
+            .or_else(|| ALIASES.get(word).and_then(|base| INDEX.get(base)))
+            .copied()
+    };
+    if let Some(group) = find(&word) {
         return group;
     }
-    // OpenSubtitles tokenizes contractions such as "don't" as "don" and "'t".
+    // A contraction is as common as the rarer of its two words: don't = do + not.
     if let Some(split) = word.find('\'') {
         let (base, suffix) = word.split_at(split);
-        if let (Some(a), Some(b)) = (INDEX.get(base), INDEX.get(suffix)) {
-            return *a.max(b);
+        let (base, other) = match (base, suffix) {
+            ("ca", "'t") => ("can", "not"),
+            ("wo", "'t") => ("will", "not"),
+            ("sha", "'t") => ("shall", "not"),
+            (base, "'t") => (base.strip_suffix('n').unwrap_or(base), "not"),
+            (base, "'m" | "'re" | "'s") => (base, "be"),
+            (base, "'ve") => (base, "have"),
+            (base, "'ll") => (base, "will"),
+            (base, "'d") => (base, "would"),
+            _ => return BANDS.len() - 1,
+        };
+        if let (Some(a), Some(b)) = (find(base), find(other)) {
+            return a.max(b);
         }
     }
     BANDS.len() - 1
@@ -144,7 +171,7 @@ pub fn count(cues: &[Cue]) -> [usize; 6] {
 
 #[test]
 fn counts_spoken_forms_and_preserves_the_rendered_line() {
-    assert_eq!(INDEX.len(), 5000);
+    assert!(INDEX.len() > 10_000);
     let text = "I don’t, DON'T… xyzzzy!";
     let cue = Cue {
         start: 0.,
@@ -153,11 +180,11 @@ fn counts_spoken_forms_and_preserves_the_rendered_line() {
     };
     assert_eq!(count(&[cue]), [3, 0, 0, 0, 0, 1]);
     assert_eq!(layout(text, FontId::default(), 100.).text, text);
-    for (i, word) in include_str!("../../assets/english-frequency.txt")
-        .lines()
+    for (i, [word]) in super::dictionary::rows::<1>("SELECT word FROM frequency ORDER BY rank")
+        .into_iter()
         .enumerate()
     {
-        assert_eq!(band(word), i / 1000);
+        assert_eq!(band(word), (i / 1000).min(BANDS.len() - 1));
     }
 }
 

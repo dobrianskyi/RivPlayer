@@ -8,7 +8,6 @@ use super::learning::Command;
 struct SenseEntry {
     pos: &'static str,
     translation: &'static str,
-    example: &'static str,
 }
 
 #[derive(Clone, Copy)]
@@ -23,35 +22,44 @@ struct Dictionary {
     ipa: HashMap<(&'static str, &'static str), Reading>,
 }
 
+/// Loaded from the shared dictionary database (see dictionary.rs): senses in
+/// file order, explicit forms, and IPA with Russian readings per word and,
+/// where the dictionary has it, per part of speech.
 static DICTIONARY: LazyLock<Dictionary> = LazyLock::new(|| {
+    use super::dictionary::rows;
     let mut entries = HashMap::<_, Vec<_>>::new();
-    let mut forms = HashMap::new();
-    for line in include_str!("../../assets/study.tsv").lines() {
-        let mut fields = line.split('\t');
-        let (Some(word), Some(pos), Some(translation), Some(example)) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        if pos == "=" {
-            forms.insert(word, translation);
-        } else {
-            entries.entry(word).or_default().push(SenseEntry {
-                pos,
-                translation,
-                example,
-            });
+    for [word, pos, translation] in rows("SELECT word,pos,meaning FROM senses ORDER BY id") {
+        entries.entry(word).or_default().push(SenseEntry { pos, translation });
+    }
+    for [word, pos, translation, _, _] in
+        rows("SELECT word,pos,meaning,en,ru FROM glosses WHERE pos NOT IN ('artifact','proper noun') ORDER BY id")
+    {
+        let senses = entries.entry(word).or_default();
+        if !senses.iter().any(|sense| sense.translation == translation) {
+            senses.insert(0, SenseEntry { pos, translation });
         }
     }
-    let ipa = include_str!("../../assets/study-ipa.tsv")
-        .lines()
-        .filter_map(|line| {
-            let (word, rest) = line.split_once('\t')?;
-            let (pos, rest) = rest.split_once('\t')?;
-            let (ipa, russian) = rest.split_once('\t')?;
-            Some(((word, pos), Reading { ipa, russian }))
-        })
+    let forms = rows("SELECT form,lemma FROM forms")
+        .into_iter()
+        .map(|[form, lemma]| (form, lemma))
         .collect();
+    let readings: HashMap<_, _> = rows("SELECT word,ipa,ru FROM pronunciation")
+        .into_iter()
+        .map(|[word, ipa, russian]| (word, Reading { ipa, russian }))
+        .collect();
+    let mut ipa = HashMap::new();
+    for [word, pos, sense_ipa] in rows("SELECT word,pos,ipa FROM senses WHERE ipa<>''") {
+        // The Russian reading belongs to one IPA; another one (a noun stressed
+        // differently) is shown without it.
+        let russian = readings
+            .get(word)
+            .filter(|reading| reading.ipa == sense_ipa)
+            .map_or("", |reading| reading.russian);
+        ipa.entry((word, pos)).or_insert(Reading { ipa: sense_ipa, russian });
+    }
+    for (word, reading) in readings {
+        ipa.insert((word, ""), reading);
+    }
     Dictionary {
         entries,
         forms,
@@ -275,7 +283,8 @@ fn part_color(pos: &str) -> Option<Color32> {
     }
 }
 
-pub fn word_meanings(word: &str) -> Vec<(&'static str, &'static str)> {
+/// Meanings of a word with the first authored English example of each.
+pub fn word_meanings(word: &str) -> Vec<(&'static str, String)> {
     let word = word
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -284,11 +293,17 @@ pub fn word_meanings(word: &str) -> Vec<(&'static str, &'static str)> {
         .replace('’', "'");
     DICTIONARY
         .lookup(&word)
-        .and_then(|lemma| DICTIONARY.entries.get(lemma))
-        .map(|entries| {
+        .and_then(|lemma| Some((lemma, DICTIONARY.entries.get(lemma)?)))
+        .map(|(lemma, entries)| {
             entries
                 .iter()
-                .map(|entry| (entry.translation, entry.example))
+                .map(|entry| {
+                    let example = super::dictionary::examples(lemma, entry.pos, entry.translation)
+                        .into_iter()
+                        .next()
+                        .map_or(String::new(), |(en, _)| en);
+                    (entry.translation, example)
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -456,8 +471,12 @@ fn word_card(ui: &mut egui::Ui, token: &Token, entries: Option<&[SenseEntry]>, e
                 egui::TextFormat::simple(FontId::proportional(14.), Color32::WHITE),
             );
             ui.label(job);
-            if !entry.example.is_empty() {
-                ui.label(RichText::new(entry.example).italics());
+            // Authored bilingual pairs only (no Tatoeba): English, then Russian.
+            if let Some(lemma) = token.lemma {
+                for (en, ru) in super::dictionary::examples(lemma, entry.pos, entry.translation) {
+                    ui.label(RichText::new(en).italics());
+                    ui.label(RichText::new(ru).color(Color32::from_gray(175)));
+                }
             }
         }
     } else {
@@ -911,7 +930,11 @@ mod tests {
         let senses = &DICTIONARY.entries["run"];
         assert_eq!(senses[words[3].sense].pos, "verb");
         assert_eq!(senses[words[5].sense].pos, "noun");
-        assert!(!DICTIONARY.entries["hello"][0].example.is_empty());
+        // Examples are authored pairs with a translation.
+        let hello = DICTIONARY.entries["hello"][0];
+        let pairs = super::super::dictionary::examples("hello", hello.pos, hello.translation);
+        assert!(pairs.iter().any(|(en, ru)| en.contains("ello") && !ru.is_empty()));
+        assert!(DICTIONARY.pronunciation("hello", "").unwrap().contains(" · "));
         assert!(tokens("Xqzzt")[0].lemma.is_none());
     }
 }

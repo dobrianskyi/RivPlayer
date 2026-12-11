@@ -533,9 +533,9 @@ impl Sidebar {
         }
         self.edit_focused |= input.has_focus();
         if input.changed() {
-            let entry = super::study::word_meanings(&edit.word).first().copied();
-            edit.meaning = entry.map_or("", |entry| entry.0).into();
-            edit.sentence = entry.map_or("", |entry| entry.1).into();
+            let entry = super::study::word_meanings(&edit.word).into_iter().next();
+            edit.meaning = entry.as_ref().map_or("", |entry| entry.0).into();
+            edit.sentence = entry.map_or(String::new(), |entry| entry.1);
         }
         let word = edit
             .word
@@ -556,7 +556,7 @@ impl Sidebar {
                             .clicked()
                         {
                             edit.meaning = (*meaning).into();
-                            edit.sentence = (*sentence).into();
+                            edit.sentence = sentence.clone();
                         }
                     }
                 });
