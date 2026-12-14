@@ -661,6 +661,11 @@ fn decode(
         DecodeTracks::Preview { tolerance, .. } => (target - tolerance.as_secs_f64()).max(0.0),
         _ => target,
     };
+    if video_target > 0.0
+        && let (Some(VideoDecoder::Av1(decoder)), Some(stream)) = (&mut video_decoder, video)
+    {
+        decoder.seek_to(stream.time_base, video_target + start);
+    }
     let video_step = video
         .and_then(|s| s.params.frame_rate)
         .filter(|r| r.num > 0 && r.den > 0)

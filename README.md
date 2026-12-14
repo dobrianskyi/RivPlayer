@@ -102,14 +102,14 @@ RivPlayer uses the system's OpenGL and ALSA libraries for graphics and sound, wi
 
 ## Build from source
 
-Building requires Rust 1.95 or newer, a system linker, pkg-config, and ALSA development headers.
+Building requires Rust 1.95 or newer, a system linker, pkg-config, and ALSA development headers. On x86-64, install NASM for the default AV1 decoder.
 
 ```sh
 cargo build --release --locked
 ./target/release/rivplayer "/path/to/video.mp4"
 ```
 
-Install NASM and build with `--features av1-simd` to enable rav1d's assembly SIMD kernels on x86-64. The default build includes multithreaded rav1d and Symphonia's SIMD optimizations.
+The default build enables rav1d’s SIMD kernels for software AV1 decoding. To build without NASM on x86-64, use `--no-default-features --features vaapi`.
 
 - `--software` forces software decoding.
 - `--vaapi` requires hardware decoding. In automatic mode, playback falls back to software if VA-API fails.

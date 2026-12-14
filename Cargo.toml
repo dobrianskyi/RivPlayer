@@ -7,7 +7,7 @@ description = "Native Linux media player with built-in decoders"
 repository = "https://github.com/dobrianskyi/RivPlayer"
 
 [features]
-default = ["vaapi"]
+default = ["vaapi", "av1-simd"]
 vaapi = ["dep:oxideav-vaapi"]
 av1-simd = ["rav1d/asm"]
 

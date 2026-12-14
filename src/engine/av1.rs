@@ -21,7 +21,11 @@ use rav1d::{
 
 use super::decode::Picture;
 
-pub struct Av1(Option<Dav1dContext>);
+pub struct Av1 {
+    context: Option<Dav1dContext>,
+    preroll: Option<(oxideav_core::TimeBase, f64)>,
+    prior: Option<RawPicture>,
+}
 
 impl Av1 {
     pub fn open(config: &[u8], threads: usize) -> Result<Self> {
@@ -35,11 +39,15 @@ impl Av1 {
         settings.max_frame_delay = 4;
         settings.frame_size_limit = 8192 * 4320;
         settings.all_layers = 0;
-        let mut decoder = Self(None);
+        let mut decoder = Self {
+            context: None,
+            preroll: None,
+            prior: None,
+        };
         // SAFETY: both storage locations are valid and settings are initialized.
         check(unsafe {
             dav1d_open(
-                Some(NonNull::from(&mut decoder.0)),
+                Some(NonNull::from(&mut decoder.context)),
                 Some(NonNull::from(&mut settings)),
             )
         })?;
@@ -49,13 +57,20 @@ impl Av1 {
         Ok(decoder)
     }
 
+    pub fn seek_to(&mut self, base: oxideav_core::TimeBase, target: f64) {
+        self.preroll = Some((base, target));
+    }
+
     pub fn decode(&mut self, packet: Option<&Packet>) -> Result<Vec<Picture>> {
         let mut out = Vec::new();
         if let Some(packet) = packet {
             self.send(&packet.data, packet.pts, &mut out)?;
         } else {
             while let Some(picture) = self.receive()? {
-                out.push(picture);
+                self.collect(picture, &mut out)?;
+            }
+            if let Some(last) = self.prior.take() {
+                out.push(last.copy()?);
             }
         }
         Ok(out)
@@ -74,32 +89,51 @@ impl Av1 {
         data.0.m.timestamp = pts.unwrap_or(i64::MIN);
         loop {
             // SAFETY: the context remains open and data is initialized.
-            let status = unsafe { dav1d_send_data(self.0, Some(NonNull::from(&mut data.0))) };
+            let status = unsafe { dav1d_send_data(self.context, Some(NonNull::from(&mut data.0))) };
             if status.0 != -libc::EAGAIN {
                 check(status)?;
                 break;
             }
-            out.push(
-                self.receive()?.ok_or_else(|| {
-                    anyhow::anyhow!("rav1d did not accept input or return a frame")
-                })?,
-            );
+            let picture = self
+                .receive()?
+                .ok_or_else(|| anyhow::anyhow!("rav1d did not accept input or return a frame"))?;
+            self.collect(picture, out)?;
         }
-        while let Some(picture) = self.receive()? {
-            out.push(picture);
+        // A second get_picture without new input drains rav1d’s frame workers.
+        // Leave them running until the next packet; decode(None) drains at EOF.
+        if let Some(picture) = self.receive()? {
+            self.collect(picture, out)?;
         }
         Ok(())
     }
 
-    fn receive(&mut self) -> Result<Option<Picture>> {
+    fn collect(&mut self, raw: RawPicture, out: &mut Vec<Picture>) -> Result<()> {
+        // Keep only the last preceding frame in rav1d storage. The pipeline
+        // needs it for seeks between frames, missing timestamps and EOF.
+        if let Some((base, target)) = self.preroll {
+            let pts = raw.0.m.timestamp;
+            if pts != i64::MIN && super::decode::seconds(pts, base) + 0.001 < target {
+                self.prior = Some(raw);
+                return Ok(());
+            }
+            self.preroll = None;
+            if let Some(prior) = self.prior.take() {
+                out.push(prior.copy()?);
+            }
+        }
+        out.push(raw.copy()?);
+        Ok(())
+    }
+
+    fn receive(&mut self) -> Result<Option<RawPicture>> {
         let mut raw = RawPicture(Dav1dPicture::default());
         // SAFETY: the context remains open and raw is valid output storage.
-        let status = unsafe { dav1d_get_picture(self.0, Some(NonNull::from(&mut raw.0))) };
+        let status = unsafe { dav1d_get_picture(self.context, Some(NonNull::from(&mut raw.0))) };
         if status.0 == -libc::EAGAIN {
             return Ok(None);
         }
         check(status)?;
-        raw.copy().map(Some)
+        Ok(Some(raw))
     }
 }
 
@@ -118,7 +152,7 @@ fn check(result: Dav1dResult) -> Result<()> {
 impl Drop for Av1 {
     fn drop(&mut self) {
         // SAFETY: this is the unique owning context slot and close clears it.
-        unsafe { dav1d_close(Some(NonNull::from(&mut self.0))) };
+        unsafe { dav1d_close(Some(NonNull::from(&mut self.context))) };
     }
 }
 
