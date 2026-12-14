@@ -140,6 +140,35 @@ pub struct AudioChunk {
 }
 
 impl AudioChunk {
+    /// Block padding is signed: positive trims the tail, negative the head.
+    fn trim_padding(&mut self, padding: f64) {
+        if padding == 0.0 {
+            return;
+        }
+        {
+            let samples = &mut self.samples;
+            let trim = ((padding.abs() * f64::from(samples.rate)).round() as usize)
+                .min(samples.data.len() / samples.channels);
+            if padding > 0.0 {
+                samples
+                    .data
+                    .truncate(samples.data.len() - trim * samples.channels);
+            } else {
+                samples.data.drain(..trim * samples.channels);
+                self.time += trim as f64 / f64::from(samples.rate);
+            }
+        }
+    }
+
+    /// Drops the samples that precede a seek target.
+    fn skip_before(&mut self, target: f64) {
+        let rate = f64::from(self.samples.rate);
+        let skip = (((target - self.time) * rate) - 0.0001).ceil().max(0.0) as usize;
+        let discard = (skip * self.samples.channels).min(self.samples.data.len());
+        self.samples.data.drain(..discard);
+        self.time += skip as f64 / rate;
+    }
+
     pub fn end(&self) -> f64 {
         self.time
             + self.samples.data.len() as f64
@@ -395,40 +424,30 @@ fn guarded_decode(
     .map_err(|_| anyhow::anyhow!("Decoder stopped on malformed media"))?
 }
 
-fn decode(
-    source: &dyn MediaSource,
-    external_audio: Option<&dyn MediaSource>,
-    options: Options,
-    cancel: &AtomicBool,
-    decode_tracks: DecodeTracks,
-    load_sidecar: bool,
-    emit: &mut dyn FnMut(Event) -> bool,
-) -> Result<()> {
-    let video_only = matches!(decode_tracks, DecodeTracks::Preview { .. });
-    let audio_only = decode_tracks == DecodeTracks::Audio;
-    let preview_deadline = video_only.then(|| Instant::now() + Duration::from_secs(4));
-    let ctx = source::runtime();
-    let mut demux =
-        source.playback_input(&ctx, options.position > 0.0 && !video_only && !audio_only)?;
-    let container_label = demux.label.clone();
-    let tracks = demux.streams().to_vec();
-    let framed_dts = container_label == "matroska";
-    let is_video = |s: &&StreamInfo| {
-        s.params.media_type == MediaType::Video
-            && VideoDecoder::supported(s.params.codec_id.as_str())
-    };
-    let is_audio = |s: &&StreamInfo| {
-        let codec = s.params.codec_id.as_str();
-        s.params.media_type == MediaType::Audio
-            && AudioDecoder::supported(codec)
-            // The DTS adapter expects one Core access unit at the head
-            // of each packet. Transport demuxers can emit partial PES.
-            && (codec != "dts" || framed_dts)
-    };
-    let is_text = |s: &&StreamInfo| {
-        s.params.media_type == MediaType::Subtitle
-            && captions::supported(s.params.codec_id.as_str())
-    };
+fn is_video(s: &&StreamInfo) -> bool {
+    s.params.media_type == MediaType::Video && VideoDecoder::supported(s.params.codec_id.as_str())
+}
+
+fn is_audio(s: &StreamInfo, framed_dts: bool) -> bool {
+    let codec = s.params.codec_id.as_str();
+    s.params.media_type == MediaType::Audio
+        && AudioDecoder::supported(codec)
+        // The DTS adapter expects one Core access unit at the head
+        // of each packet. Transport demuxers can emit partial PES.
+        && (codec != "dts" || framed_dts)
+}
+
+fn is_text(s: &&StreamInfo) -> bool {
+    s.params.media_type == MediaType::Subtitle && captions::supported(s.params.codec_id.as_str())
+}
+
+/// The requested tracks, or the first decodable ones when fallback is allowed.
+fn select_tracks<'a>(
+    tracks: &'a [StreamInfo],
+    options: &Options,
+    framed_dts: bool,
+) -> Result<(Option<&'a StreamInfo>, Option<&'a StreamInfo>)> {
+    let is_audio = |s: &&StreamInfo| is_audio(s, framed_dts);
     let find_video = || {
         tracks
             .iter()
@@ -458,14 +477,166 @@ fn decode(
             "Audio track #{index} is unavailable"
         );
     }
-    let main = video.or(audio).with_context(|| {
-        let found = tracks
-            .iter()
-            .map(|s| s.params.codec_id.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("No supported audio or video track ({found})")
-    })?;
+    Ok((video, audio))
+}
+
+/// A seek request against an opened container.
+struct Seek<'a> {
+    source: &'a dyn MediaSource,
+    ctx: &'a oxideav_core::RuntimeContext,
+    main: &'a StreamInfo,
+    active: &'a [u32],
+    start: f64,
+    duration: Option<f64>,
+    /// Origin of a manual jump that may land on a nearby keyframe.
+    fast_from: Option<f64>,
+    video: bool,
+    /// Never scan from the beginning: used for hover previews of remote files.
+    indexed_only: bool,
+}
+
+impl Seek<'_> {
+    /// Positions `demux` at or before `target`, moving `target` when a fast
+    /// seek lands on a nearby keyframe. `Ok(false)` abandons the request.
+    fn position(
+        &self,
+        demux: &mut source::PlaybackInput,
+        target: &mut f64,
+        initial_packets: &mut VecDeque<Packet>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<bool> {
+        let base = self.main.time_base.as_rational();
+        let ticks = ((*target + self.start) * base.den as f64 / base.num as f64) as i64;
+        // FLV without a keyframe table can report the requested time while
+        // positioning at EOF. Exact reports from this demuxer need a scan.
+        let flv = demux.format_name() == "flv";
+        let ps = demux.format_name() == "mpegps";
+        let mut landed = (!ps)
+            .then(|| demux.seek_to(self.main.index, ticks).ok())
+            .flatten()
+            .filter(|&actual| actual < ticks || (!flv && actual == ticks));
+        if let (Some(origin), Some(actual)) = (self.fast_from, landed)
+            && matches!(demux.format_name(), "matroska" | "mov" | "mp4")
+            && self.duration.is_none_or(|end| *target < end)
+        {
+            // The index rounds down. Probe ahead when that would send a
+            // forward jump backwards or leave a long run of frames to decode.
+            let previous = seconds(actual, self.main.time_base) - self.start;
+            // Allow a second of playback between repeated jumps across a 10 s GOP.
+            let tolerance = (*target - origin).abs().min(5.0) * 1.2 + 0.05;
+            let acceptable = |time: f64| {
+                time >= 0.0
+                    && (time - *target).abs() <= tolerance
+                    && (time - origin) * (*target - origin).signum() >= tolerance * 0.2
+            };
+            if acceptable(previous) {
+                *target = previous;
+            } else {
+                let probe =
+                    ticks.saturating_add((tolerance * base.den as f64 / base.num as f64) as i64);
+                let next = demux
+                    .seek_to(self.main.index, probe)
+                    .ok()
+                    .map(|pts| seconds(pts, self.main.time_base) - self.start);
+                if let Some(next) = next.filter(|&t| acceptable(t)) {
+                    *target = next;
+                } else {
+                    landed = demux
+                        .seek_to(self.main.index, ticks)
+                        .ok()
+                        .filter(|&pts| pts <= ticks);
+                }
+            }
+        }
+        if landed.is_some() {
+            initial_packets.clear();
+        } else if self.indexed_only {
+            // A hover on a remote file must not trigger a scan from the beginning.
+            return Ok(false);
+        } else {
+            *demux = self.source.playback_input(self.ctx, false)?;
+            demux.set_active_streams(self.active);
+            initial_packets.clear();
+            if (flv || ps) && self.video {
+                match scan_to_keyframe(
+                    demux.as_mut(),
+                    self.main.index,
+                    *target + self.start,
+                    ps,
+                    self.active,
+                    stop,
+                ) {
+                    Ok(Some(packets)) => *initial_packets = packets,
+                    _ if stop() => return Ok(false),
+                    _ => {
+                        *demux = self.source.playback_input(self.ctx, false)?;
+                        demux.set_active_streams(self.active);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Places decoded audio packets on the media timeline.
+#[derive(Default)]
+struct AudioTimeline {
+    end: Option<f64>,
+    previous_block: Option<f64>,
+}
+
+impl AudioTimeline {
+    fn place(
+        &mut self,
+        packet: &Packet,
+        origin: f64,
+        delay: f64,
+        matroska: bool,
+        opus: bool,
+    ) -> f64 {
+        let mut timestamp = packet_time(packet);
+        if matroska && packet.duration.unwrap_or(0) == 0 {
+            // In a lace without BlockDuration, the demuxer repeats the block
+            // timestamp on every frame. Only the first frame starts there.
+            let repeated = timestamp == self.previous_block;
+            self.previous_block = timestamp;
+            if repeated {
+                timestamp = None;
+            }
+        } else {
+            self.previous_block = None;
+        }
+        let mut time = timestamp.map_or_else(|| self.end.unwrap_or(0.0), |v| v - origin - delay);
+        if self.end.is_none() && delay > 0.0 {
+            if time.abs() < 0.0005 {
+                time = 0.0;
+            }
+            // Matroska can round the first Opus block after a seek up
+            // by one tick (the initial block before the cue is absent).
+            // All Opus packet durations are multiples of 2.5 ms.
+            if opus && time > 0.0 {
+                let aligned = ((time + delay) * 400.).round() / 400. - delay;
+                if (aligned - time).abs() <= 0.001001 {
+                    time = aligned;
+                }
+            }
+        }
+        // Millisecond container timestamps round audio packet boundaries.
+        if let Some(end) = self.end
+            && (time - end).abs() <= 0.003
+        {
+            time = end;
+        }
+        time
+    }
+}
+
+fn probe_timeline(
+    demux: &mut source::PlaybackInput,
+    video: Option<&StreamInfo>,
+    audio: Option<&StreamInfo>,
+) -> Result<(f64, Option<f64>, VecDeque<Packet>)> {
     let mut initial_packets = VecDeque::new();
     let packet_timestamps = matches!(demux.format_name(), "mpegts" | "mpegps");
     let start = if packet_timestamps {
@@ -518,6 +689,41 @@ fn decode(
                 .max_by(f64::total_cmp)
         })
         .filter(|&n| n > 0.0);
+    Ok((start, duration, initial_packets))
+}
+fn decode(
+    source: &dyn MediaSource,
+    external_audio: Option<&dyn MediaSource>,
+    options: Options,
+    cancel: &AtomicBool,
+    decode_tracks: DecodeTracks,
+    load_sidecar: bool,
+    emit: &mut dyn FnMut(Event) -> bool,
+) -> Result<()> {
+    let video_only = matches!(decode_tracks, DecodeTracks::Preview { .. });
+    let audio_only = decode_tracks == DecodeTracks::Audio;
+    let preview_deadline = video_only.then(|| Instant::now() + Duration::from_secs(4));
+    let ctx = source::runtime();
+    let mut demux =
+        source.playback_input(&ctx, options.position > 0.0 && !video_only && !audio_only)?;
+    let container_label = demux.label.clone();
+    log::debug!(
+        "Opening {container_label} at {:.3}s ({:?})",
+        options.position,
+        options.mode
+    );
+    let tracks = demux.streams().to_vec();
+    let framed_dts = container_label == "matroska";
+    let (video, audio) = select_tracks(&tracks, &options, framed_dts)?;
+    let main = video.or(audio).with_context(|| {
+        let found = tracks
+            .iter()
+            .map(|s| s.params.codec_id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("No supported audio or video track ({found})")
+    })?;
+    let (start, duration, mut initial_packets) = probe_timeline(&mut demux, video, audio)?;
     let mut video_decoder = video
         .filter(|_| !audio_only)
         .map(|s| VideoDecoder::open(&ctx, &s.params, options))
@@ -580,91 +786,33 @@ fn decode(
         .collect();
     demux.set_active_streams(&active);
     if target > 0.0 && (!video_only || video.is_some()) {
-        let base = main.time_base.as_rational();
-        let ticks = ((target + start) * base.den as f64 / base.num as f64) as i64;
-        // FLV without a keyframe table can report the requested time while
-        // positioning at EOF. Exact reports from this demuxer need a scan.
-        let flv = demux.format_name() == "flv";
-        let ps = demux.format_name() == "mpegps";
-        let mut landed = (!ps)
-            .then(|| demux.seek_to(main.index, ticks).ok())
-            .flatten()
-            .filter(|&actual| actual < ticks || (!flv && actual == ticks));
-        if let (Some(origin), Some(actual)) = (options.fast_seek_from, landed)
-            && video.is_some()
-            && external_audio.is_none()
-            && decode_tracks == DecodeTracks::Playback
-            && matches!(demux.format_name(), "matroska" | "mov" | "mp4")
-            && duration.is_none_or(|end| target < end)
-        {
-            // The index rounds down. Probe ahead when that would send a
-            // forward jump backwards or leave a long run of frames to decode.
-            let previous = seconds(actual, main.time_base) - start;
-            // Allow a second of playback between repeated jumps across a 10 s GOP.
-            let tolerance = (target - origin).abs().min(5.0) * 1.2 + 0.05;
-            let acceptable = |time: f64| {
-                time >= 0.0
-                    && (time - target).abs() <= tolerance
-                    && (time - origin) * (target - origin).signum() >= tolerance * 0.2
-            };
-            if acceptable(previous) {
-                target = previous;
-            } else {
-                let probe =
-                    ticks.saturating_add((tolerance * base.den as f64 / base.num as f64) as i64);
-                let next = demux
-                    .seek_to(main.index, probe)
-                    .ok()
-                    .map(|pts| seconds(pts, main.time_base) - start);
-                if let Some(next) = next.filter(|&t| acceptable(t)) {
-                    target = next;
-                } else {
-                    landed = demux
-                        .seek_to(main.index, ticks)
-                        .ok()
-                        .filter(|&pts| pts <= ticks);
+        let stop = || {
+            cancel.load(Ordering::Relaxed)
+                || preview_deadline.is_some_and(|end| Instant::now() >= end)
+        };
+        let seek = Seek {
+            source,
+            ctx: &ctx,
+            main,
+            active: &active,
+            start,
+            duration,
+            fast_from: options.fast_seek_from.filter(|_| {
+                video.is_some()
+                    && external_audio.is_none()
+                    && decode_tracks == DecodeTracks::Playback
+            }),
+            video: video.is_some(),
+            indexed_only: matches!(
+                decode_tracks,
+                DecodeTracks::Preview {
+                    indexed_only: true,
+                    ..
                 }
-            }
-        }
-        if landed.is_some() {
-            initial_packets.clear();
-        } else if matches!(
-            decode_tracks,
-            DecodeTracks::Preview {
-                indexed_only: true,
-                ..
-            }
-        ) {
-            // A hover on a remote file must not trigger a scan from the beginning.
+            ),
+        };
+        if !seek.position(&mut demux, &mut target, &mut initial_packets, &stop)? {
             return Ok(());
-        } else {
-            demux = source.playback_input(&ctx, false)?;
-            demux.set_active_streams(&active);
-            initial_packets.clear();
-            if (flv || ps) && video.is_some() {
-                match scan_to_keyframe(
-                    demux.as_mut(),
-                    main.index,
-                    target + start,
-                    ps,
-                    &active,
-                    || {
-                        cancel.load(Ordering::Relaxed)
-                            || preview_deadline.is_some_and(|end| Instant::now() >= end)
-                    },
-                ) {
-                    Ok(Some(packets)) => initial_packets = packets,
-                    _ if cancel.load(Ordering::Relaxed)
-                        || preview_deadline.is_some_and(|end| Instant::now() >= end) =>
-                    {
-                        return Ok(());
-                    }
-                    _ => {
-                        demux = source.playback_input(&ctx, false)?;
-                        demux.set_active_streams(&active);
-                    }
-                }
-            }
         }
     }
     let info = Info {
@@ -676,7 +824,11 @@ fn decode(
         duration,
         start,
         video: tracks.iter().filter(is_video).map(Track::from).collect(),
-        audio: tracks.iter().filter(is_audio).map(Track::from).collect(),
+        audio: tracks
+            .iter()
+            .filter(|s| is_audio(s, framed_dts))
+            .map(Track::from)
+            .collect(),
         captions: tracks.iter().filter(is_text).map(Track::from).collect(),
         available_audio: tracks
             .iter()
@@ -757,8 +909,7 @@ fn decode(
         .map_or(1.0 / 30.0, |r| r.den as f64 / r.num as f64);
     let mut last_video = None;
     let mut decode_elapsed = Duration::ZERO;
-    let mut audio_end = None;
-    let mut previous_block_time = None;
+    let mut timeline = AudioTimeline::default();
     let mut prior_frame: Option<TimedPicture> = None;
     let mut has_video = false;
     let mut has_audio = false;
@@ -887,46 +1038,19 @@ fn decode(
             } else {
                 start
             };
-            let mut timestamp = packet_time(&packet);
-            if matroska_audio && packet.duration.unwrap_or(0) == 0 {
-                // In a lace without BlockDuration, the demuxer repeats the block
-                // timestamp on every frame. Only the first frame starts there.
-                let repeated = timestamp == previous_block_time;
-                previous_block_time = timestamp;
-                if repeated {
-                    timestamp = None;
-                }
-            } else {
-                previous_block_time = None;
-            }
             let input = if imported {
                 &external.as_ref().unwrap().demux
             } else {
                 &demux
             };
             let (delay, padding) = input.audio_timing(s.index);
-            let mut time =
-                timestamp.map_or_else(|| audio_end.unwrap_or(0.0), |v| v - origin - delay);
-            if audio_end.is_none() && delay > 0.0 {
-                if time.abs() < 0.0005 {
-                    time = 0.0;
-                }
-                // Matroska can round the first Opus block after a seek up
-                // by one tick (the initial block before the cue is absent).
-                // All Opus packet durations are multiples of 2.5 ms.
-                if s.params.codec_id.as_str() == "opus" && time > 0.0 {
-                    let aligned = ((time + delay) * 400.).round() / 400. - delay;
-                    if (aligned - time).abs() <= 0.001001 {
-                        time = aligned;
-                    }
-                }
-            }
-            // Millisecond container timestamps round audio packet boundaries.
-            if let Some(end) = audio_end
-                && (time - end).abs() <= 0.003
-            {
-                time = end;
-            }
+            let time = timeline.place(
+                &packet,
+                origin,
+                delay,
+                matroska_audio,
+                s.params.codec_id.as_str() == "opus",
+            );
             let samples = match decoder.decode(&packet) {
                 Ok(samples) => samples,
                 Err(err)
@@ -945,28 +1069,11 @@ fn decode(
             if samples.data.is_empty() || samples.channels == 0 || samples.rate == 0 {
                 continue;
             }
-            // Block padding is signed: positive trims the tail, negative the head.
             let mut chunk = AudioChunk { time, samples };
-            if padding != 0.0 {
-                let samples = &mut chunk.samples;
-                let trim = ((padding.abs() * f64::from(samples.rate)).round() as usize)
-                    .min(samples.data.len() / samples.channels);
-                if padding > 0.0 {
-                    samples
-                        .data
-                        .truncate(samples.data.len() - trim * samples.channels);
-                } else {
-                    samples.data.drain(..trim * samples.channels);
-                    chunk.time += trim as f64 / f64::from(samples.rate);
-                }
-            }
-            audio_end = Some(chunk.end());
+            chunk.trim_padding(padding);
+            timeline.end = Some(chunk.end());
             if !packet.flags.discard && chunk.end() > target {
-                let rate = f64::from(chunk.samples.rate);
-                let skip = (((target - chunk.time) * rate) - 0.0001).ceil().max(0.0) as usize;
-                let discard = (skip * chunk.samples.channels).min(chunk.samples.data.len());
-                chunk.samples.data.drain(..discard);
-                chunk.time += skip as f64 / rate;
+                chunk.skip_before(target);
                 if chunk.samples.data.is_empty() {
                     continue;
                 }
@@ -1012,7 +1119,8 @@ fn decode(
         }
         bail!("The file contains no decodable frames");
     }
-    let end = audio_end
+    let end = timeline
+        .end
         .filter(|_| external_track.is_none())
         .unwrap_or_default()
         .max(last_video.map_or(0.0, |v| v + video_step));

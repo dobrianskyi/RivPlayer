@@ -3,7 +3,7 @@ mod bitmap;
 use std::{
     collections::HashMap,
     fs::{self, File},
-    io::{Read, Write},
+    io::Read,
     ops::Range,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -235,23 +235,8 @@ pub fn save_srt_copy<'a>(
     for (index, (start, end, text)) in cues.enumerate() {
         output.push_str(&srt_block(index, start, end, text));
     }
-    let mut file = stage_srt(video, &output)?;
-    for revision in 1.. {
-        let extension = if revision == 1 {
-            format!("{suffix}.srt")
-        } else {
-            format!("{suffix}-{revision}.srt")
-        };
-        let path = video.with_extension(extension);
-        match file.persist_noclobber(&path) {
-            Ok(_) => return Ok(path),
-            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-                file = error.file;
-            }
-            Err(error) => return Err(error).context("Saving the subtitle file"),
-        }
-    }
-    unreachable!()
+    crate::files::persist_revision(stage_srt(video, &output)?, video, suffix)
+        .context("Saving the subtitle file")
 }
 
 pub fn srt_block(index: usize, start: f64, end: f64, text: &str) -> String {
@@ -368,14 +353,7 @@ fn stage_srt(path: &Path, text: &str) -> Result<tempfile::NamedTempFile> {
         text.len() <= MAX_SIDECAR_BYTES,
         "Subtitle file is larger than 8 MiB"
     );
-    let directory = path
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut file =
-        tempfile::NamedTempFile::new_in(directory).context("Creating a temporary subtitle file")?;
-    file.write_all(text.as_bytes())
-        .context("Writing subtitles")?;
+    let file = crate::files::stage(path, text.as_bytes()).context("Writing subtitles")?;
     file.as_file().sync_all().context("Saving subtitles")?;
     Ok(file)
 }

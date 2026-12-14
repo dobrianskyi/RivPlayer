@@ -42,7 +42,9 @@ impl Remote {
     }
     fn block(&self, offset: u64) -> io::Result<Block> {
         {
-            let mut cache = HOT.lock().unwrap();
+            let mut cache = HOT
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(i) = cache
                 .iter()
                 .position(|b| b.key == self.key && b.offset == offset)
@@ -60,7 +62,9 @@ impl Remote {
         let mut bytes = vec![0; size];
         self.file.read_exact_at(&mut bytes, offset)?;
         let bytes: Arc<[u8]> = bytes.into();
-        let mut cache = HOT.lock().unwrap();
+        let mut cache = HOT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         cache.truncate(63);
         cache.push_front(Block {
             key: self.key,

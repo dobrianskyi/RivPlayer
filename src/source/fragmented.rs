@@ -1,10 +1,11 @@
+use crate::engine::seconds;
 use std::{
     collections::{HashMap, HashSet},
     io::SeekFrom,
     ops::Range,
 };
 
-use oxideav_core::{Demuxer, Error, MediaType, Packet, ReadSeek, Result, StreamInfo, TimeBase};
+use oxideav_core::{Demuxer, Error, MediaType, Packet, ReadSeek, Result, StreamInfo};
 use oxideav_mov::{
     atom::{self, AtomHeader},
     edit::{
@@ -371,9 +372,4 @@ fn in_payload(payloads: &[Range<u64>], offset: u64, size: u32) -> bool {
     payloads.get(i).is_some_and(|span| {
         offset >= span.start && offset.saturating_add(u64::from(size)) <= span.end
     })
-}
-
-fn seconds(timestamp: i64, base: TimeBase) -> f64 {
-    let base = base.as_rational();
-    timestamp as f64 * base.num as f64 / base.den as f64
 }

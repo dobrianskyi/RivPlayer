@@ -153,7 +153,13 @@ impl MediaSource for CachedSource {
     }
     fn playback_input(&self, ctx: &RuntimeContext, seek: bool) -> Result<PlaybackInput> {
         // Only borrow a used reader if the caller will reposition it before reading.
-        if seek && let Some((reader, label)) = self.idle.lock().unwrap().take() {
+        if seek
+            && let Some((reader, label)) = self
+                .idle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        {
             return Ok(PlaybackInput {
                 reader: Some(reader),
                 label,

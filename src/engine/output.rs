@@ -102,7 +102,10 @@ impl AudioOutput {
     pub fn replace(&mut self, epoch: u64, queue: Receiver<Prepared>) {
         self.clear_staged();
         self.queue = queue.clone();
-        *self.replacement.lock().unwrap() = Some((epoch, queue));
+        *self
+            .replacement
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((epoch, queue));
     }
 
     pub fn latency(&self) -> Duration {
@@ -114,11 +117,17 @@ impl AudioOutput {
     }
 
     pub fn stage(&self, epoch: u64, queue: Receiver<Prepared>) {
-        *self.staged.lock().unwrap() = Some((epoch, queue));
+        *self
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((epoch, queue));
     }
 
     pub fn clear_staged(&self) {
-        self.staged.lock().unwrap().take();
+        self.staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
     }
 
     pub fn open(rx: Receiver<Prepared>, clock: Arc<Mutex<Clock>>) -> Result<Self> {
@@ -135,7 +144,10 @@ impl AudioOutput {
         let staged = StagedAudio::default();
         let replacement = StagedAudio::default();
         let latency_us = Arc::new(AtomicU64::new(20_000));
-        let epoch = clock.lock().unwrap().epoch;
+        let epoch = clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .epoch;
         let open = |config: &StreamConfig| -> Result<Stream> {
             let rx = rx.clone();
             let clock = clock.clone();
@@ -224,42 +236,75 @@ impl Prepared {
     }
 }
 
-// Windowed sinc lookup built before CPAL starts. Narrow the passband when
-// downsampling. Normalize truncated kernels at packet boundaries.
-const RESOLUTION: usize = 1024;
+impl Prepared {
+    /// Whether `next` continues this chunk without a gap at the playback rate.
+    fn joins(&self, next: &Self, rate: f64) -> bool {
+        self.rate == next.rate
+            && ((next.time - self.time) / rate * self.rate - self.frames.len() as f64).abs() < 0.5
+    }
+}
+
+// Windowed sinc lookup built before CPAL starts. The pass band narrows when
+// downsampling. The kernel reads across packet boundaries; where a neighbour
+// is missing (start, seek, underrun) the truncated kernel is renormalized.
+const LOBES: usize = 12;
+const RESOLUTION: usize = 512;
 fn kernel() -> Vec<f32> {
-    (0..=12 * RESOLUTION)
+    (0..=LOBES * RESOLUTION)
         .map(|i| {
             if i == 0 {
                 return 1.;
             }
             let x = std::f32::consts::PI * i as f32 / RESOLUTION as f32;
-            x.sin() / x * (0.5 + 0.5 * (x / 12.).cos())
+            x.sin() / x * (0.5 + 0.5 * (x / LOBES as f32).cos())
         })
         .collect()
 }
-fn resample(frames: &[[f32; 4]], index: f64, ratio: f64, table: &[f32]) -> [f32; 4] {
+
+/// Source frames the kernel reads on each side of the output position.
+fn reach(ratio: f64) -> usize {
+    (LOBES as f64 / ratio.min(1.)).ceil() as usize
+}
+
+/// `index` addresses `frames`; `prior` and `next` are its contiguous neighbours.
+fn resample(
+    [prior, frames, next]: [&[[f32; 4]]; 3],
+    index: f64,
+    ratio: f64,
+    table: &[f32],
+) -> [f32; 4] {
     let i = index as usize;
-    if ratio == 1. {
-        let next = frames[(i + 1).min(frames.len() - 1)];
-        return std::array::from_fn(|c| {
-            frames[i][c] + (next[c] - frames[i][c]) * (index - i as f64) as f32
-        });
+    if ratio == 1. && index == i as f64 {
+        return frames[i];
     }
     let cutoff = ratio.min(1.);
-    let radius = (12. / cutoff).ceil() as usize;
-    let start = i.saturating_sub(radius);
-    let end = (i + radius + 1).min(frames.len());
+    let radius = reach(ratio) as isize;
+    let len = frames.len() as isize;
     let mut out = [0.; 4];
     let mut total = 0.;
-    for (j, frame) in frames[start..end].iter().enumerate() {
-        let at = ((start + j) as f64 - index).abs() * cutoff * RESOLUTION as f64;
-        if let Some(&weight) = table.get(at.round() as usize) {
-            total += weight;
-            for c in 0..4 {
-                out[c] += weight * frame[c];
-            }
+    for k in i as isize - radius..=i as isize + radius {
+        // A negative offset wraps past every slice length and reads as absent.
+        let frame = if k < 0 {
+            prior.get((prior.len() as isize + k) as usize)
+        } else if k < len {
+            frames.get(k as usize)
+        } else {
+            next.get((k - len) as usize)
+        };
+        let Some(frame) = frame else { continue };
+        let at = (k as f64 - index).abs() * cutoff * RESOLUTION as f64;
+        let slot = at as usize;
+        let (Some(&a), Some(&b)) = (table.get(slot), table.get(slot + 1)) else {
+            continue;
+        };
+        let weight = a + (b - a) * (at - slot as f64) as f32;
+        total += weight;
+        for c in 0..4 {
+            out[c] += weight * frame[c];
         }
+    }
+    if !total.is_finite() || total.abs() < 0.25 {
+        return frames[i];
     }
     out.map(|v| v / total)
 }
@@ -268,8 +313,21 @@ struct Feed {
     epoch: u64,
     queue: Receiver<Prepared>,
     pending: Option<Prepared>,
+    // Neighbours of `pending` for the resampling kernel.
+    prior: Option<Prepared>,
+    next: Option<Prepared>,
 }
-
+impl Feed {
+    fn new(epoch: u64, queue: Receiver<Prepared>) -> Self {
+        Self {
+            epoch,
+            queue,
+            pending: None,
+            prior: None,
+            next: None,
+        }
+    }
+}
 fn build<T: SizedSample + FromSample<f32>>(
     device: &Device,
     config: &StreamConfig,
@@ -279,11 +337,7 @@ fn build<T: SizedSample + FromSample<f32>>(
 ) -> Result<Stream, cpal::BuildStreamError> {
     let channels = usize::from(config.channels);
     let sample_rate = f64::from(config.sample_rate);
-    let mut feed = Feed {
-        epoch: input.epoch,
-        queue: input.rx,
-        pending: None,
-    };
+    let mut feed = Feed::new(input.epoch, input.rx);
     let mut previous: Option<Feed> = None;
     let mut voice = Voice::new(sample_rate as f32);
     let table = kernel();
@@ -302,11 +356,7 @@ fn build<T: SizedSample + FromSample<f32>>(
                 && let Some((epoch, queue)) = next.take()
             {
                 previous = None;
-                feed = Feed {
-                    epoch,
-                    queue,
-                    pending: None,
-                };
+                feed = Feed::new(epoch, queue);
                 voice = Voice::new(sample_rate as f32);
             }
             let timestamp = info.timestamp();
@@ -341,14 +391,7 @@ fn build<T: SizedSample + FromSample<f32>>(
                             && staged.as_ref().is_some_and(|(id, _)| *id == epoch)
                             && let Some((_, queue)) = staged.take()
                         {
-                            previous = Some(std::mem::replace(
-                                &mut feed,
-                                Feed {
-                                    epoch,
-                                    queue,
-                                    pending: None,
-                                },
-                            ));
+                            previous = Some(std::mem::replace(&mut feed, Feed::new(epoch, queue)));
                         } else {
                             time += step;
                             continue;
@@ -356,19 +399,34 @@ fn build<T: SizedSample + FromSample<f32>>(
                     }
                     loop {
                         if feed.pending.is_none() {
-                            feed.pending = feed.queue.try_recv().ok();
+                            feed.pending = feed.next.take().or_else(|| feed.queue.try_recv().ok());
                         }
                         let Some(chunk) = feed.pending.as_ref() else {
                             break;
                         };
                         let index = (media_time - chunk.time) / state.rate * chunk.rate;
-                        if index >= chunk.frames.len() as f64 {
-                            feed.pending = None;
+                        let count = chunk.frames.len();
+                        if index >= count as f64 {
+                            feed.prior = feed.pending.take();
                             continue;
                         }
                         if index >= 0. {
+                            let ratio = sample_rate / chunk.rate;
+                            if feed.next.is_none() && index as usize + reach(ratio) >= count {
+                                feed.next = feed.queue.try_recv().ok();
+                            }
+                            let prior = feed
+                                .prior
+                                .as_ref()
+                                .filter(|prior| prior.joins(chunk, state.rate))
+                                .map_or(&[][..], |prior| &prior.frames);
+                            let next = feed
+                                .next
+                                .as_ref()
+                                .filter(|next| chunk.joins(next, state.rate))
+                                .map_or(&[][..], |next| &next.frames);
                             let [left, right, dialogue, extra] =
-                                resample(&chunk.frames, index, sample_rate / chunk.rate, &table);
+                                resample([prior, &chunk.frames, next], index, ratio, &table);
                             let center = chunk.center.then_some(dialogue);
                             let mix = center.unwrap_or_default() * std::f32::consts::FRAC_1_SQRT_2
                                 + extra;
@@ -398,11 +456,11 @@ fn build<T: SizedSample + FromSample<f32>>(
         },
         move |err| {
             if matches!(err, cpal::StreamError::BufferUnderrun) {
-                eprintln!("Audio output: {err}; backend recovery in progress");
+                log::warn!("Audio output: {err}; backend recovery in progress");
                 return;
             }
             if !failed.swap(true, Ordering::Relaxed) {
-                eprintln!("Audio output: {err}");
+                log::warn!("Audio output: {err}");
             }
         },
         None,
@@ -417,13 +475,44 @@ mod tests {
     fn resampling_preserves_dc_and_rejects_above_nyquist() {
         let table = kernel();
         let dc = vec![[0.7; 4]; 128];
+        let alone = |frames| [&[][..], frames, &[][..]];
+        assert_eq!(resample(alone(&dc), 0.5, 1., &[]), dc[0]);
         let high: Vec<_> = (0..128)
             .map(|i| [if i % 2 == 0 { 1. } else { -1. }; 4])
             .collect();
         for pos in [0., 32.3, 127.8] {
-            assert!((resample(&dc, pos, 0.5, &table)[0] - 0.7).abs() < 1e-5);
+            assert!((resample(alone(&dc), pos, 0.5, &table)[0] - 0.7).abs() < 1e-5);
         }
-        assert!(resample(&high, 64., 0.5, &table)[0].abs() < 0.001);
+        assert!(resample(alone(&high), 64., 0.5, &table)[0].abs() < 0.001);
+    }
+
+    #[test]
+    fn resampling_is_continuous_across_packets() {
+        let table = kernel();
+        let tone = |n: f64| (n * 0.9).sin() as f32;
+        let whole: Vec<_> = (0..192).map(|n| [tone(f64::from(n)); 4]).collect();
+        let (a, rest) = whole.split_at(64);
+        let (b, c) = rest.split_at(64);
+        for ratio in [48_000. / 44_100., 1., 0.5] {
+            for step in 0..640 {
+                let pos = f64::from(step) * 0.1;
+                let joined = resample([a, b, c], pos, ratio, &table)[0];
+                let reference = resample([&[], &whole, &[]], 64. + pos, ratio, &table)[0];
+                assert!((joined - reference).abs() < 1e-6, "{ratio} {pos}");
+                if ratio >= 1. {
+                    assert!((joined - tone(64. + pos)).abs() < 2e-3, "{ratio} {pos}");
+                }
+            }
+        }
+        let chunk = |time, frames: &[[f32; 4]]| Prepared {
+            time,
+            rate: 48_000.,
+            center: false,
+            frames: frames.to_vec(),
+        };
+        // At 1.5x a 64-frame packet spans 2 ms of media time.
+        assert!(chunk(1., a).joins(&chunk(1.002, b), 1.5));
+        assert!(!chunk(1., a).joins(&chunk(1.004, b), 1.5));
     }
     #[test]
     fn boost_amplifies_quiet_audio_and_compresses_peaks() {

@@ -41,14 +41,8 @@ fn cue_index(cues: &[Cue]) -> Vec<f64> {
 type Transcript = HashMap<u32, Vec<Cue>>;
 
 struct TranscriptLoad {
-    cancel: Arc<AtomicBool>,
+    _cancel: crate::worker::Cancellation,
     receive: Receiver<anyhow::Result<Transcript>>,
-}
-
-impl Drop for TranscriptLoad {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -155,7 +149,10 @@ struct FrameBudget {
 
 impl FrameBudget {
     fn reserve(self: &Arc<Self>, bytes: usize, cancel: &AtomicBool) -> Option<FrameReservation> {
-        let used = self.used.lock().unwrap();
+        let used = self
+            .used
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // An oversized frame must be able to pass through an otherwise empty queue.
         let mut used = self
             .freed
@@ -164,7 +161,7 @@ impl FrameBudget {
                     && *used != 0
                     && bytes > FRAME_QUEUE_BYTES.saturating_sub(*used)
             })
-            .unwrap();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
@@ -176,7 +173,10 @@ impl FrameBudget {
     }
 
     fn cancel(&self, cancel: &AtomicBool) {
-        let _used = self.used.lock().unwrap();
+        let _used = self
+            .used
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         cancel.store(true, Ordering::Relaxed);
         self.freed.notify_one();
     }
@@ -189,7 +189,11 @@ struct FrameReservation {
 
 impl Drop for FrameReservation {
     fn drop(&mut self) {
-        *self.budget.used.lock().unwrap() -= self.bytes;
+        *self
+            .budget
+            .used
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) -= self.bytes;
         self.budget.freed.notify_one();
     }
 }
@@ -457,7 +461,10 @@ impl Player {
         self.source.is_some()
     }
     pub fn position(&self) -> f64 {
-        self.clock.lock().unwrap().position_at(Instant::now())
+        self.clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .position_at(Instant::now())
     }
     pub fn duration(&self) -> Option<f64> {
         self.decoded_end
@@ -473,7 +480,10 @@ impl Player {
         self.reached_end
     }
     pub fn rate(&self) -> f64 {
-        self.clock.lock().unwrap().rate
+        self.clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .rate
     }
 
     pub fn open(&mut self, source: Arc<dyn MediaSource>, position: f64) {
@@ -575,7 +585,10 @@ impl Player {
         self.next_frame = None;
         self.embedded.clear();
         self.error = None;
-        let mut clock = self.clock.lock().unwrap();
+        let mut clock = self
+            .clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         clock.position = position;
         clock.start = None;
     }
@@ -625,7 +638,10 @@ impl Player {
         self.wants_play = false;
         self.reached_end = true;
         self.retire_audio();
-        let mut clock = self.clock.lock().unwrap();
+        let mut clock = self
+            .clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         clock.start = None;
         clock.position = end.max(0.0);
     }
@@ -659,7 +675,10 @@ impl Player {
 
     fn cancel_transition_preroll(&mut self) {
         if self.transition_preroll.take().is_some() {
-            self.clock.lock().unwrap().cut = None;
+            self.clock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .cut = None;
             if let Some(audio) = &self.audio {
                 audio.clear_staged();
             }
@@ -678,7 +697,10 @@ impl Player {
             return;
         }
         let Some(info) = &self.info else { return };
-        let clock = *self.clock.lock().unwrap();
+        let clock = *self
+            .clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(anchor) = clock.start else { return };
         let now = Instant::now();
         let position = clock.position_at(now);
@@ -722,7 +744,10 @@ impl Player {
             {
                 audio.stage(self.transition_epoch, queue);
             }
-            self.clock.lock().unwrap().cut = Some(PlaybackCut {
+            self.clock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .cut = Some(PlaybackCut {
                 start: to,
                 end: from,
                 epoch: self.transition_epoch,
@@ -753,7 +778,10 @@ impl Player {
         let boundary =
             anchor + Duration::from_secs_f64(((from - clock.position) / clock.rate).max(0.0));
         {
-            let mut clock = self.clock.lock().unwrap();
+            let mut clock = self
+                .clock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             clock.cut = None;
             clock.epoch = self.transition_epoch;
             clock.position = to;
@@ -798,7 +826,10 @@ impl Player {
     }
 
     fn freeze(&self) {
-        let mut clock = self.clock.lock().unwrap();
+        let mut clock = self
+            .clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         clock.position = clock.position_at(Instant::now());
         clock.start = None;
     }
@@ -808,7 +839,7 @@ impl Player {
             audio.pause();
             let (sent, done) = bounded(1);
             let wake = self.wake.clone();
-            thread::spawn(move || {
+            crate::worker::foreground("audio-retire", move || {
                 drop(audio);
                 let _ = sent.send(());
                 wake();
@@ -819,7 +850,10 @@ impl Player {
 
     pub fn set_rate(&mut self, rate: f64) {
         let position = self.position();
-        self.clock.lock().unwrap().rate = rate;
+        self.clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .rate = rate;
         if self.has_source() {
             self.restart(position);
         }
@@ -882,11 +916,17 @@ impl Player {
     }
 
     pub fn voice_boost(&self) -> bool {
-        self.clock.lock().unwrap().voice
+        self.clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .voice
     }
 
     pub fn set_voice_boost(&mut self, enabled: bool) {
-        self.clock.lock().unwrap().voice = enabled;
+        self.clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .voice = enabled;
     }
 
     pub fn restore_volume(&mut self, volume: f32, muted: bool) {
@@ -904,7 +944,10 @@ impl Player {
     }
 
     fn apply_volume(&self) {
-        self.clock.lock().unwrap().volume = if self.muted { 0.0 } else { self.volume };
+        self.clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .volume = if self.muted { 0.0 } else { self.volume };
     }
 
     pub fn load_captions(&mut self, path: &Path) {
@@ -912,7 +955,7 @@ impl Player {
         let (send, receive) = bounded(1);
         let wake = self.wake.clone();
         self.pending_sidecar = Some(receive);
-        thread::spawn(move || {
+        crate::worker::foreground("sidecar-reader", move || {
             let _ = send.send(load_sidecar(&path).map(|cues| (path, cues)));
             wake();
         });
@@ -938,15 +981,15 @@ impl Player {
         self.transcript_error = None;
         let origin = info.start;
         let (send, receive) = bounded(1);
-        let cancel = Arc::new(AtomicBool::new(false));
+        let guard = crate::worker::Cancellation::default();
+        let cancel = guard.flag();
         self.transcript_load = Some(TranscriptLoad {
-            cancel: cancel.clone(),
+            _cancel: guard,
             receive,
         });
         let wake = self.wake.clone();
         let source = source.clone();
-        thread::spawn(move || {
-            crate::source::background_io();
+        crate::worker::detached("transcript", move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 transcript(source.as_ref(), origin, &cancel)
             }))
@@ -982,19 +1025,6 @@ impl Player {
             Captions::Sidecar => self.sidecar.as_ref().map_or(&[], Sidecar::cues),
             Captions::Off => &[],
         }
-    }
-
-    pub fn toggle_captions(&mut self) {
-        self.captions = if self.captions != Captions::Off {
-            Captions::Off
-        } else if self.has_sidecar() {
-            Captions::Sidecar
-        } else {
-            self.info
-                .as_ref()
-                .and_then(|i| i.captions.first())
-                .map_or(Captions::Off, |t| Captions::Track(t.index))
-        };
     }
 
     // Monotone prefix maxima preserve overlaps (including long-lived cues)
@@ -1065,7 +1095,7 @@ impl Player {
     }
 
     fn audio_output_failed(&mut self, reason: &str) {
-        eprintln!("Audio output failed at {:.3}s: {reason}", self.position());
+        log::error!("Audio output failed at {:.3}s: {reason}", self.position());
         if self.wants_play && self.audio_recovery.schedule(Instant::now()) {
             self.notice = Some("Reconnecting audio…".into());
         } else {
@@ -1078,7 +1108,7 @@ impl Player {
         self.retire_audio();
     }
 
-    pub fn tick(&mut self) -> Option<TimedPicture> {
+    fn poll_captions(&mut self) {
         if let Some(load) = &self.transcript_load {
             match load.receive.try_recv() {
                 Ok(Ok(tracks)) => {
@@ -1115,6 +1145,9 @@ impl Player {
                 Err(crossbeam_channel::TryRecvError::Empty) => {}
             }
         }
+    }
+    pub fn tick(&mut self) -> Option<TimedPicture> {
+        self.poll_captions();
         if self
             .audio
             .as_ref()
@@ -1138,7 +1171,7 @@ impl Player {
         {
             self.audio_recovery.retry_at = None;
             self.audio_recovery.attempts += 1;
-            eprintln!(
+            log::info!(
                 "Reconnecting audio, attempt {} at {:.3}s",
                 self.audio_recovery.attempts,
                 self.position()
@@ -1159,7 +1192,10 @@ impl Player {
                     if let Some(position) = info.seek_landing {
                         self.forward_seeked = true;
                         self.options.position = position;
-                        self.clock.lock().unwrap().position = position;
+                        self.clock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .position = position;
                     }
                     self.options.video = info.current_video;
                     self.external_audio_confirmed = info.external_audio.is_some();
@@ -1176,13 +1212,16 @@ impl Player {
                         if let Some(audio) = self.audio.as_mut() {
                             self.transition_epoch = self.transition_epoch.wrapping_add(1);
                             audio.replace(self.transition_epoch, rx);
-                            self.clock.lock().unwrap().epoch = self.transition_epoch;
+                            self.clock
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .epoch = self.transition_epoch;
                         } else {
                             match AudioOutput::open(rx, self.clock.clone()) {
                                 Ok(audio) => {
                                     self.audio = Some(audio);
                                     if self.audio_recovery.attempts > 0 {
-                                        eprintln!("Audio reconnected at {:.3}s", self.position());
+                                        log::info!("Audio reconnected at {:.3}s", self.position());
                                         self.audio_recovery.recovered_at = Some(Instant::now());
                                         if self.notice.as_deref() == Some("Reconnecting audio…") {
                                             self.notice = None;
@@ -1262,7 +1301,10 @@ impl Player {
             self.start_pending = None;
             self.preroll = false;
             if self.wants_play {
-                let mut clock = self.clock.lock().unwrap();
+                let mut clock = self
+                    .clock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let lead = self.audio.as_ref().map_or(Duration::ZERO, |a| {
                     (a.latency() + Duration::from_millis(5))
                         .clamp(Duration::from_millis(10), Duration::from_millis(80))
@@ -1355,7 +1397,11 @@ impl Player {
         let (queued, bytes) = self.session.as_ref().map_or((0, 0), |session| {
             (
                 session.frames.len() + usize::from(self.next_frame.is_some()),
-                *session.frame_budget.used.lock().unwrap(),
+                *session
+                    .frame_budget
+                    .used
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
             )
         });
         let latency = self.audio.as_ref().map_or(0, |a| a.latency().as_millis());
@@ -1562,6 +1608,12 @@ mod tests {
             );
         });
         drop(oversized);
-        assert_eq!(*budget.used.lock().unwrap(), 0);
+        assert_eq!(
+            *budget
+                .used
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            0
+        );
     }
 }

@@ -26,17 +26,7 @@ pub trait MediaSource: Send + Sync {
         open(ctx, self).map(|(demux, _)| demux)
     }
 
-    fn open_described(&self, ctx: &RuntimeContext) -> Result<(Box<dyn Demuxer>, String)> {
-        let demux = self.open_demuxer(ctx)?;
-        let format = demux.format_name().to_owned();
-        Ok((demux, format))
-    }
-
-    fn playback_input(&self, ctx: &RuntimeContext, _seek: bool) -> Result<PlaybackInput> {
-        let (demux, label) = self.open_described(ctx)?;
-        Ok(PlaybackInput::new(demux, label))
-    }
-
+    fn playback_input(&self, ctx: &RuntimeContext, seek: bool) -> Result<PlaybackInput>;
     fn sidecar(&self) -> Option<PathBuf> {
         None
     }
@@ -95,10 +85,6 @@ impl MediaSource for LocalFile {
     fn playback_input(&self, ctx: &RuntimeContext, _seek: bool) -> Result<PlaybackInput> {
         open_input(ctx, self)
     }
-    fn open_described(&self, ctx: &RuntimeContext) -> Result<(Box<dyn Demuxer>, String)> {
-        open(ctx, self)
-    }
-
     fn title(&self) -> String {
         self.0
             .file_name()

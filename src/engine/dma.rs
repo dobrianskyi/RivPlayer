@@ -40,7 +40,7 @@ type Export = unsafe extern "C" fn(*mut c_void, u32, u32, u32, *mut Descriptor) 
 pub struct DmaFrame {
     pub origin: (u32, u32),
     desc: Box<Descriptor>,
-    fds: Vec<OwnedFd>,
+    fds: Vec<Arc<OwnedFd>>,
     _lease: Arc<()>,
 }
 impl DmaFrame {
@@ -132,37 +132,61 @@ impl DmaFrame {
 }
 
 // SAFETY: the caller transfers all valid descriptors exactly once.
-unsafe fn take_objects(desc: &Descriptor) -> Option<Vec<OwnedFd>> {
+unsafe fn take_objects(desc: &Descriptor) -> Option<Vec<Arc<OwnedFd>>> {
     let mut fds = Vec::new();
     for obj in desc.obj.iter().take(desc.objects as usize) {
-        if obj.fd < 0 || fds.iter().any(|fd: &OwnedFd| fd.as_raw_fd() == obj.fd) {
+        if obj.fd < 0 {
+            continue;
+        }
+        if let Some(shared) = fds
+            .iter()
+            .find(|fd: &&Arc<OwnedFd>| fd.as_raw_fd() == obj.fd)
+        {
+            fds.push(Arc::clone(shared));
             continue;
         }
         // SAFETY: successful export transfers one fd per object to us.
-        fds.push(unsafe { OwnedFd::from_raw_fd(obj.fd) });
+        fds.push(Arc::new(unsafe { OwnedFd::from_raw_fd(obj.fd) }));
     }
     if desc.objects == 0 || fds.len() != desc.objects as usize {
         return None;
     }
     Some(fds)
 }
-#[test]
-fn invalid_middle_object_releases_remaining_fds() {
-    use std::io::Read;
-    use std::os::{fd::IntoRawFd, unix::net::UnixStream};
-    let (a, mut peer_a) = UnixStream::pair().unwrap();
-    let (b, mut peer_b) = UnixStream::pair().unwrap();
-    let mut desc = Descriptor {
-        objects: 3,
-        ..Default::default()
-    };
-    desc.obj[0].fd = a.into_raw_fd();
-    desc.obj[1].fd = -1;
-    desc.obj[2].fd = b.into_raw_fd();
-    // SAFETY: both sockets were transferred above.
-    assert!(unsafe { take_objects(&desc) }.is_none());
-    for peer in [&mut peer_a, &mut peer_b] {
-        peer.set_nonblocking(true).unwrap();
-        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn repeated_object_keeps_one_owner() {
+        use std::os::fd::IntoRawFd;
+        let mut desc = Descriptor {
+            objects: 2,
+            ..Default::default()
+        };
+        desc.obj[0].fd = tempfile::tempfile().unwrap().into_raw_fd();
+        desc.obj[1].fd = desc.obj[0].fd;
+        // SAFETY: both entries refer to the one transferred file.
+        let fds = unsafe { take_objects(&desc) }.unwrap();
+        assert!(Arc::ptr_eq(&fds[0], &fds[1]));
+    }
+    #[test]
+    fn invalid_middle_object_releases_remaining_fds() {
+        use std::io::Read;
+        use std::os::{fd::IntoRawFd, unix::net::UnixStream};
+        let (a, mut peer_a) = UnixStream::pair().unwrap();
+        let (b, mut peer_b) = UnixStream::pair().unwrap();
+        let mut desc = Descriptor {
+            objects: 3,
+            ..Default::default()
+        };
+        desc.obj[0].fd = a.into_raw_fd();
+        desc.obj[1].fd = -1;
+        desc.obj[2].fd = b.into_raw_fd();
+        // SAFETY: both sockets were transferred above.
+        assert!(unsafe { take_objects(&desc) }.is_none());
+        for peer in [&mut peer_a, &mut peer_b] {
+            peer.set_nonblocking(true).unwrap();
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        }
     }
 }

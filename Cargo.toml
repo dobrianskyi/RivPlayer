@@ -17,6 +17,7 @@ cpal = "0.17.3"
 crossbeam-channel = "0.5"
 eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
 libc = "0.2"
+log = "0.4"
 libloading = { version = "0.8.9", optional = true }
 miniz_oxide = "0.9"
 flate2 = "1"
