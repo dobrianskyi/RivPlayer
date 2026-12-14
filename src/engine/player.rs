@@ -14,10 +14,9 @@ use crossbeam_channel::{Receiver, bounded, unbounded};
 use crate::source::MediaSource;
 
 use super::{
-    AudioChunk, BitmapFrame, Cue, DecodeMode, Event, HardwareError, Info, Options, Sidecar,
-    TimedPicture,
+    BitmapFrame, Cue, DecodeMode, Event, HardwareError, Info, Options, Sidecar, TimedPicture,
     captions::{load_sidecar, transcript},
-    output::{AudioOutput, Clock, MAX_VOLUME, PlaybackCut},
+    output::{AudioOutput, Clock, MAX_VOLUME, PlaybackCut, Prepared},
     pipeline,
     stretch::Stretch,
 };
@@ -141,7 +140,7 @@ impl Worker {
 struct Session {
     frames: Receiver<QueuedPicture>,
     frame_budget: Arc<FrameBudget>,
-    audio: Option<Receiver<AudioChunk>>,
+    audio: Option<Receiver<Prepared>>,
     events: Receiver<Notice>,
     cancel: Arc<AtomicBool>,
 }
@@ -236,7 +235,8 @@ impl Session {
             let mut stretch: Option<Stretch> = None;
             let mut output_error = None;
             let mut audio_connected = true;
-            let mut send_audio = |mut chunk| {
+            let mut send_audio = |chunk| {
+                let mut chunk = Prepared::new(chunk);
                 while audio_connected && !worker_cancel.load(Ordering::Relaxed) {
                     match audio_tx.send_timeout(chunk, Duration::from_millis(5)) {
                         Ok(()) => break,
@@ -1457,7 +1457,10 @@ mod tests {
         while Instant::now() < deadline {
             player.tick();
             assert!(player.error.is_none(), "{:?}", player.error);
-            if !player.is_loading() && player.position() > 0.7 && player.audio.is_some() {
+            if !player.is_loading()
+                && player.position() > 0.7
+                && let Some(audio) = &player.audio
+            {
                 if player.audio_recovery.recovered_at.is_some() {
                     assert!(player.is_playing());
                     assert!(player.notice.is_none(), "{:?}", player.notice);
@@ -1471,12 +1474,7 @@ mod tests {
                     }
                 }
                 if failures == 0 || player.audio_recovery.recovered_at.is_some() {
-                    player
-                        .audio
-                        .as_ref()
-                        .unwrap()
-                        .failed
-                        .store(true, Ordering::Relaxed);
+                    audio.failed.store(true, Ordering::Relaxed);
                     failures += 1;
                 }
             }
