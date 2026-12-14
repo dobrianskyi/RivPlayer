@@ -71,7 +71,7 @@ impl Drop for Picture {
 pub enum VideoDecoder {
     Oxide(Box<dyn oxideav_core::Decoder>, Box<CodecParameters>),
     Mpeg(Box<MpegVideo>),
-    Av1(Av1),
+    Av1(Box<Av1>),
     #[cfg(feature = "vaapi")]
     Vaapi(Box<super::vaapi::VaDecoder>),
 }
@@ -140,7 +140,7 @@ impl VideoDecoder {
             bail!("This build has no VA-API support");
         }
         if params.codec_id.as_str() == "av1" {
-            return Ok(Self::Av1(Av1::open(&params.extradata, threads)?));
+            return Ok(Self::Av1(Box::new(Av1::open(&params.extradata, threads)?)));
         }
 
         let mut params = params.clone();

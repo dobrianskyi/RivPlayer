@@ -38,7 +38,8 @@ struct Descriptor {
 type Export = unsafe extern "C" fn(*mut c_void, u32, u32, u32, *mut Descriptor) -> i32;
 
 pub struct DmaFrame {
-    desc: Descriptor,
+    pub origin: (u32, u32),
+    desc: Box<Descriptor>,
     fds: Vec<OwnedFd>,
     _lease: Arc<()>,
 }
@@ -46,8 +47,7 @@ impl DmaFrame {
     pub(super) fn export(
         session: &DecodeSession,
         slot: usize,
-        w: u32,
-        h: u32,
+        (x, y, w, h): (u32, u32, u32, u32),
         bits: u8,
     ) -> Option<Self> {
         static VA: OnceLock<Option<(Library, Export)>> = OnceLock::new();
@@ -63,6 +63,9 @@ impl DmaFrame {
             .as_ref()?;
         session.sync(slot).ok()?;
         let mut desc = Descriptor::default();
+        for obj in &mut desc.obj {
+            obj.fd = -1;
+        }
         // SAFETY: live surface on its owning thread, writable PRIME 2 descriptor.
         // READ_ONLY | SEPARATE_LAYERS provides individual Y and UV textures.
         if unsafe {
@@ -77,23 +80,16 @@ impl DmaFrame {
         {
             return None;
         }
-        let mut fds = Vec::new();
-        for obj in desc.obj.iter().take(desc.objects as usize) {
-            if obj.fd < 0 {
-                return None;
-            }
-            // SAFETY: successful export transfers one fd per object to us.
-            fds.push(unsafe { OwnedFd::from_raw_fd(obj.fd) });
-        }
+        // SAFETY: a successful export transfers ownership of its objects.
+        let fds = unsafe { take_objects(&desc) }?;
         let formats = match bits {
             8 => [b"R8  ", b"GR88"],
             10 => [b"R16 ", b"GR32"],
             _ => return None,
         };
         if desc.layers != 2
-            || desc.width < w
-            || desc.height < h
-            || desc.objects > 4
+            || desc.width < x.checked_add(w)?
+            || desc.height < y.checked_add(h)?
             || desc.layer[..2].iter().zip(formats).any(|(l, fmt)| {
                 l.planes != 1 || l.object[0] >= desc.objects || l.format != u32::from_le_bytes(*fmt)
             })
@@ -101,7 +97,8 @@ impl DmaFrame {
             return None;
         }
         Some(Self {
-            desc,
+            origin: (x, y),
+            desc: Box::new(desc),
             fds,
             _lease: session.lease(slot),
         })
@@ -131,5 +128,41 @@ impl DmaFrame {
         }
         attrs.push(0x3038);
         attrs
+    }
+}
+
+// SAFETY: the caller transfers all valid descriptors exactly once.
+unsafe fn take_objects(desc: &Descriptor) -> Option<Vec<OwnedFd>> {
+    let mut fds = Vec::new();
+    for obj in desc.obj.iter().take(desc.objects as usize) {
+        if obj.fd < 0 || fds.iter().any(|fd: &OwnedFd| fd.as_raw_fd() == obj.fd) {
+            continue;
+        }
+        // SAFETY: successful export transfers one fd per object to us.
+        fds.push(unsafe { OwnedFd::from_raw_fd(obj.fd) });
+    }
+    if desc.objects == 0 || fds.len() != desc.objects as usize {
+        return None;
+    }
+    Some(fds)
+}
+#[test]
+fn invalid_middle_object_releases_remaining_fds() {
+    use std::io::Read;
+    use std::os::{fd::IntoRawFd, unix::net::UnixStream};
+    let (a, mut peer_a) = UnixStream::pair().unwrap();
+    let (b, mut peer_b) = UnixStream::pair().unwrap();
+    let mut desc = Descriptor {
+        objects: 3,
+        ..Default::default()
+    };
+    desc.obj[0].fd = a.into_raw_fd();
+    desc.obj[1].fd = -1;
+    desc.obj[2].fd = b.into_raw_fd();
+    // SAFETY: both sockets were transferred above.
+    assert!(unsafe { take_objects(&desc) }.is_none());
+    for peer in [&mut peer_a, &mut peer_b] {
+        peer.set_nonblocking(true).unwrap();
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
     }
 }

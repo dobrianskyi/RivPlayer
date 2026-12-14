@@ -12,9 +12,10 @@ use rivplayer::engine::Picture;
 
 const VERTEX: &str = r#"
 out vec2 uv;
+uniform vec4 crop_uv;
 void main() {
     vec2 point = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
-    uv = vec2(point.x, 1.0 - point.y);
+    uv = crop_uv.xy + crop_uv.zw * vec2(point.x, 1.0 - point.y);
     gl_Position = vec4(point * 2.0 - 1.0, 0., 1.);
 }
 "#;
@@ -120,6 +121,7 @@ pub struct Renderer {
 }
 
 struct Uniforms {
+    crop: Option<glow::UniformLocation>,
     layout: Option<glow::UniformLocation>,
     scale: Option<glow::UniformLocation>,
     range: Option<glow::UniformLocation>,
@@ -200,6 +202,7 @@ impl Renderer {
             }
             let uniform = |name| gl.get_uniform_location(program, name);
             let uniforms = Uniforms {
+                crop: uniform("crop_uv"),
                 layout: uniform("layout_mode"),
                 scale: uniform("sample_scale"),
                 range: uniform("range_values"),
@@ -260,6 +263,7 @@ impl Renderer {
                 unsafe { gl.finish() };
                 self.pinned = None;
             }
+            self.uploaded = None;
             self.upload(gl, picture)?;
             #[cfg(feature = "vaapi")]
             if picture.dma.is_some() {
@@ -286,28 +290,7 @@ impl Renderer {
         use PixelFormat::*;
         let format = picture.format;
         let native_p010 = picture.p010 && self.normalized_16;
-        let layout = match format {
-            Nv12 if native_p010 => 8,
-            Nv12 if picture.p010 => 7,
-            Nv12 => 1,
-            Nv21 => 2,
-            Gbrp8 | Gbrp10Le | Gbrp12Le | Gbrp14Le | Gbrp16Le => 3,
-            Rgb24 | Rgba => 4,
-            Bgr24 | Bgra => 5,
-            Gray8 | Gray10Le | Gray12Le | Gray16Le => 6,
-            _ if format.plane_count() >= 3 && format.chroma_subsampling().is_some() => {
-                if picture.color.matrix.0 == 0 { 3 } else { 0 }
-            }
-            _ => bail!("Unsupported display pixel format {format:?}"),
-        };
-        let bits = match format {
-            Nv12 if picture.p010 => 10,
-            Yuv420P10Le | Yuv422P10Le | Yuv444P10Le | Gbrp10Le | Gray10Le => 10,
-            Yuv420P12Le | Yuv422P12Le | Yuv444P12Le | Gbrp12Le | Gray12Le => 12,
-            Gbrp14Le => 14,
-            Yuv420P16Le | Yuv422P16Le | Yuv444P16Le | Gbrp16Le | Gray16Le => 16,
-            _ => 8,
-        };
+        let (layout, bits) = pixel_layout(picture, native_p010)?;
         let planes = picture.frame.image_planes();
         let used = match layout {
             1 | 2 | 7 | 8 => 2,
@@ -317,15 +300,34 @@ impl Renderer {
         #[cfg(feature = "vaapi")]
         if let Some(frame) = &picture.dma {
             self.geometry = [(0, 0, 0); 3];
+            let (x, y) = frame.origin;
             for i in 0..2 {
                 let (w, h) = format
-                    .plane_dimensions(i, picture.width, picture.height)
+                    .plane_dimensions(i, x + picture.width, y + picture.height)
                     .context("Invalid DMA dimensions")?;
                 if !self
                     .importer
                     .as_ref()
                     .is_some_and(|importer| importer.attach(gl, self.textures[i], i, frame, w, h))
                 {
+                    // Orphan both EGL siblings before releasing this VA lease.
+                    unsafe {
+                        for texture in &self.textures[..2] {
+                            gl.bind_texture(glow::TEXTURE_2D, Some(*texture));
+                            gl.tex_image_2d(
+                                glow::TEXTURE_2D,
+                                0,
+                                glow::R8 as i32,
+                                1,
+                                1,
+                                0,
+                                glow::RED,
+                                glow::UNSIGNED_BYTE,
+                                glow::PixelUnpackData::Slice(None),
+                            );
+                        }
+                        gl.finish();
+                    }
                     self.importer = None;
                     self.retry_upload = true;
                     bail!("DMA-BUF import unavailable; switching to texture upload");
@@ -442,34 +444,17 @@ impl Renderer {
             }
         }
 
-        let (kr, kb) = match picture.color.matrix.0 {
-            1 => (0.2126, 0.0722),
-            9 | 10 => (0.2627, 0.0593),
-            5..=7 => (0.299, 0.114),
-            _ if picture.height >= 720 => (0.2126, 0.0722),
-            _ => (0.299, 0.114),
-        };
-        let depth = picture
-            .frame
-            .plane_significant_bits(0)
-            .unwrap_or(bits)
-            .clamp(8, 16);
-        let codes = ((1_u32 << depth) - 1) as f32;
-        let units = (1_u32 << (depth - 8)) as f32;
-        let full = picture.color.range == ColorRange::Full
-            || format.implied_color_range() == Some(ColorRange::Full);
-        let (offset, gain, center, chroma_gain) = if full {
-            (0.0, 1.0, 128.0 * units / codes, 1.0)
-        } else {
-            (
-                16.0 * units / codes,
-                codes / (219.0 * units),
-                128.0 * units / codes,
-                codes / (224.0 * units),
-            )
-        };
+        let (kr, kb) = coefficients(picture);
+        let (offset, gain, center, chroma_gain) = sample_range(picture, bits);
+        #[cfg(feature = "vaapi")]
+        let (x, y) = picture.dma.as_ref().map_or((0, 0), |f| f.origin);
+        #[cfg(not(feature = "vaapi"))]
+        let (x, y) = (0, 0);
+        let u = x as f32 / (x + picture.width) as f32;
+        let v = y as f32 / (y + picture.height) as f32;
         // SAFETY: these uniform locations belong to the bound video shader.
         unsafe {
+            gl.uniform_4_f32(self.uniforms.crop.as_ref(), u, v, 1. - u, 1. - v);
             gl.uniform_1_i32(self.uniforms.layout.as_ref(), layout);
             gl.uniform_1_i32(
                 self.uniforms.transfer.as_ref(),
@@ -491,11 +476,75 @@ impl Renderer {
     pub fn destroy(&self, gl: &glow::Context) {
         // SAFETY: eframe calls on_exit while the GL context is current.
         unsafe {
+            if self.pinned.is_some() {
+                gl.finish();
+            }
             for tex in self.textures {
                 gl.delete_texture(tex);
             }
             gl.delete_vertex_array(self.vao);
             gl.delete_program(self.program);
         }
+    }
+}
+
+pub(super) fn pixel_layout(picture: &Picture, native_p010: bool) -> Result<(i32, u8)> {
+    use PixelFormat::*;
+    let format = picture.format;
+    let layout = match format {
+        Nv12 if native_p010 => 8,
+        Nv12 if picture.p010 => 7,
+        Nv12 => 1,
+        Nv21 => 2,
+        Gbrp8 | Gbrp10Le | Gbrp12Le | Gbrp14Le | Gbrp16Le => 3,
+        Rgb24 | Rgba => 4,
+        Bgr24 | Bgra => 5,
+        Gray8 | Gray10Le | Gray12Le | Gray16Le => 6,
+        _ if format.plane_count() >= 3 && format.chroma_subsampling().is_some() => {
+            if picture.color.matrix.0 == 0 { 3 } else { 0 }
+        }
+        _ => bail!("Unsupported display pixel format {format:?}"),
+    };
+    let bits = match format {
+        Nv12 if picture.p010 => 10,
+        Yuv440P10Le | Yuv420P10Le | Yuv422P10Le | Yuv444P10Le | Gbrp10Le | Gray10Le => 10,
+        Yuv440P12Le | Yuv420P12Le | Yuv422P12Le | Yuv444P12Le | Gbrp12Le | Gray12Le => 12,
+        Gbrp14Le => 14,
+        Yuv420P16Le | Yuv422P16Le | Yuv444P16Le | Gbrp16Le | Gray16Le => 16,
+        _ => 8,
+    };
+    Ok((layout, bits))
+}
+pub(super) fn coefficients(picture: &Picture) -> (f32, f32) {
+    let (kr, kb) = match picture.color.matrix.0 {
+        1 => (0.2126, 0.0722),
+        9 | 10 => (0.2627, 0.0593),
+        5..=7 => (0.299, 0.114),
+        _ if picture.height >= 720 => (0.2126, 0.0722),
+        _ => (0.299, 0.114),
+    };
+    (kr, kb)
+}
+
+pub(super) fn sample_range(picture: &Picture, bits: u8) -> (f32, f32, f32, f32) {
+    let format = picture.format;
+    let depth = picture
+        .frame
+        .plane_significant_bits(0)
+        .unwrap_or(bits)
+        .clamp(8, 16);
+    let codes = ((1_u32 << depth) - 1) as f32;
+    let units = (1_u32 << (depth - 8)) as f32;
+    let full = picture.color.range == ColorRange::Full
+        || format.implied_color_range() == Some(ColorRange::Full);
+    if full {
+        (0.0, 1.0, 128.0 * units / codes, 1.0)
+    } else {
+        (
+            16.0 * units / codes,
+            codes / (219.0 * units),
+            128.0 * units / codes,
+            codes / (224.0 * units),
+        )
     }
 }

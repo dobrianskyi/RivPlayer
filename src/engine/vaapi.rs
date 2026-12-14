@@ -153,8 +153,7 @@ impl VaDecoder {
                     && let Some(picture) = export(
                         decoder.session(),
                         p.slot,
-                        p.width,
-                        p.height,
+                        (0, 0, p.width, p.height),
                         p.bit_depth,
                         pts,
                         color,
@@ -179,8 +178,7 @@ impl VaDecoder {
                     && let Some(picture) = export(
                         decoder.session(),
                         p.slot,
-                        p.width,
-                        p.height,
+                        (0, 0, p.width, p.height),
                         p.bit_depth,
                         pts,
                         color,
@@ -203,10 +201,14 @@ impl VaDecoder {
                 for p in pictures {
                     let (x, y, w, h) = p.crop;
                     if self.direct
-                        && x == 0
-                        && y == 0
-                        && let Some(picture) =
-                            export(decoder.session(), p.slot, w, h, p.bit_depth, pts, color)
+                        && let Some(picture) = export(
+                            decoder.session(),
+                            p.slot,
+                            (x, y, w, h),
+                            p.bit_depth,
+                            pts,
+                            color,
+                        )
                     {
                         self.reorder.push(picture);
                         continue;
@@ -223,10 +225,14 @@ impl VaDecoder {
                 for p in pictures.into_iter().filter(|p| p.output) {
                     let (x, y, w, h) = p.crop;
                     if self.direct
-                        && x == 0
-                        && y == 0
-                        && let Some(picture) =
-                            export(decoder.session(), p.slot, w, h, p.bit_depth, pts, color)
+                        && let Some(picture) = export(
+                            decoder.session(),
+                            p.slot,
+                            (x, y, w, h),
+                            p.bit_depth,
+                            pts,
+                            color,
+                        )
                     {
                         self.reorder.push(picture);
                         continue;
@@ -290,13 +296,13 @@ fn hevc_config(data: &[u8]) -> Result<(u8, Vec<&[u8]>)> {
 fn export(
     session: Option<&oxideav_vaapi::session::DecodeSession>,
     slot: usize,
-    width: u32,
-    height: u32,
+    crop: (u32, u32, u32, u32),
     bits: u8,
     pts: Option<i64>,
     color: ColorSignal,
 ) -> Option<Picture> {
-    let dma = super::DmaFrame::export(session?, slot, width, height, bits)?;
+    let (_, _, width, height) = crop;
+    let dma = super::DmaFrame::export(session?, slot, crop, bits)?;
     Some(Picture {
         width,
         height,

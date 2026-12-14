@@ -11,7 +11,7 @@ use std::{
 
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions};
-use oxideav_core::{ColorRange, PixelFormat};
+use oxideav_core::PixelFormat;
 use rivplayer::{
     engine::{self, Picture},
     source::LocalFile,
@@ -198,6 +198,7 @@ impl Drop for Preview {
 }
 
 pub fn thumbnail(picture: &Picture) -> Option<ColorImage> {
+    let (layout, bits) = super::video::pixel_layout(picture, false).ok()?;
     let format = picture.format;
     let (width, height) = (picture.width, picture.height);
     if width == 0 || height == 0 {
@@ -236,14 +237,7 @@ pub fn thumbnail(picture: &Picture) -> Option<ColorImage> {
             let depth = picture
                 .frame
                 .plane_significant_bits(plane)
-                .unwrap_or_else(|| {
-                    use PixelFormat::*;
-                    match format {
-                        Gray10Le | Yuv420P10Le | Yuv422P10Le | Yuv444P10Le | Yuv440P10Le => 10,
-                        Gray12Le | Yuv420P12Le | Yuv422P12Le | Yuv444P12Le | Yuv440P12Le => 12,
-                        _ => 16,
-                    }
-                })
+                .unwrap_or(bits)
                 .clamp(8, 16);
             let value = u16::from_le_bytes([*data.data.get(at)?, *data.data.get(at + 1)?]);
             return Some(f32::from(value) * 255.0 / ((1_u32 << depth) - 1) as f32);
@@ -251,40 +245,31 @@ pub fn thumbnail(picture: &Picture) -> Option<ColorImage> {
         Some(f32::from(*data.data.get(at)?))
     };
     let mut rgb = Vec::with_capacity(w * h * 3);
-    let full = picture.color.range == ColorRange::Full
-        || format.implied_color_range() == Some(ColorRange::Full);
-    let hd = picture.color.matrix.0 == 1 || (picture.color.matrix.0 == 2 && height >= 720);
+    let (offset, gain, center, chroma_gain) = super::video::sample_range(picture, bits);
+    let (kr, kb) = super::video::coefficients(picture);
     for row in 0..h {
         for col in 0..w {
             let x = (((col as f64 + 0.5) * f64::from(width)) / w as f64) as u32;
             let y = (((row as f64 + 0.5) * f64::from(height)) / h as f64) as u32;
-            use PixelFormat::*;
             let get = |plane, channel| sample(plane, x, y, channel);
-            let color = match format {
-                Rgb24 | Rgba => [get(0, 0)?, get(0, 1)?, get(0, 2)?],
-                Bgr24 | Bgra => [get(0, 2)?, get(0, 1)?, get(0, 0)?],
+            let color = match layout {
+                3 => [get(2, 0)?, get(0, 0)?, get(1, 0)?],
+                4 => [get(0, 0)?, get(0, 1)?, get(0, 2)?],
+                5 => [get(0, 2)?, get(0, 1)?, get(0, 0)?],
                 _ => {
                     let luma = get(0, 0)?;
-                    let (u, v) = match format {
-                        Nv12 => (get(1, 0)?, get(1, 1)?),
-                        Nv21 => (get(1, 1)?, get(1, 0)?),
-                        _ if planes.len() >= 3 => (get(1, 0)?, get(2, 0)?),
-                        _ => (128.0, 128.0),
+                    let (u, v) = match layout {
+                        1 | 7 | 8 => (get(1, 0)?, get(1, 1)?),
+                        2 => (get(1, 1)?, get(1, 0)?),
+                        6 => (center * 255., center * 255.),
+                        _ => (get(1, 0)?, get(2, 0)?),
                     };
-                    let (l, u, v) = if full {
-                        (luma, u - 128.0, v - 128.0)
-                    } else {
-                        (
-                            (luma - 16.0) * 255.0 / 219.0,
-                            (u - 128.0) * 255.0 / 224.0,
-                            (v - 128.0) * 255.0 / 224.0,
-                        )
-                    };
-                    if hd {
-                        [l + 1.575 * v, l - 0.187 * u - 0.468 * v, l + 1.856 * u]
-                    } else {
-                        [l + 1.402 * v, l - 0.344 * u - 0.714 * v, l + 1.772 * u]
-                    }
+                    let l = (luma - offset * 255.) * gain;
+                    let u = (u - center * 255.) * chroma_gain;
+                    let v = (v - center * 255.) * chroma_gain;
+                    let r = l + 2. * (1. - kr) * v;
+                    let b = l + 2. * (1. - kb) * u;
+                    [r, (l - kr * r - kb * b) / (1. - kr - kb), b]
                 }
             };
             rgb.extend(color.map(|v| v.clamp(0.0, 255.0) as u8));
