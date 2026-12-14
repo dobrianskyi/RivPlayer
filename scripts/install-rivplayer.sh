@@ -127,10 +127,10 @@ queue() {
         }
         local sum
         sum=$(awk -v f="$file" '$2==f {print $1}' "$folder/OFFLINE-SHA256SUMS")
-        [[ $sum =~ ^[a-f0-9]{64}$ ]] && echo "$sum  $folder/$file" | sha256sum --check --status || {
+        if ! [[ $sum =~ ^[a-f0-9]{64}$ ]] || ! echo "$sum  $folder/$file" | sha256sum --check --status; then
             echo "Invalid offline package: $file" >&2
             exit 1
-        }
+        fi
     elif [[ $name == rivplayer-model-hy-mt ]]; then
         get_hy_mt "${published[$name]}" "$file"
     else

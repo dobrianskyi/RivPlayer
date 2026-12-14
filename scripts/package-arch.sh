@@ -64,6 +64,7 @@ make_component() {
     local deps=() optional=() spdx=()
     case "$name" in
         rivplayer)
+            python3 "$root/scripts/notices.py"
             install -Dm755 "$release" "$lib/rivplayer"
             mkdir -p "$work/payload/usr/bin"
             ln -s ../lib/rivplayer/rivplayer "$work/payload/usr/bin/rivplayer"

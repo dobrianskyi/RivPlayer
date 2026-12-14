@@ -77,9 +77,10 @@ fi
 printf 'pkgname=%q\npkgver=1\npkgrel=1\npkgdesc=%q\narch=(any)\ndepends=(%q)\nmodel=%q\n' \
     "rivplayer-model-$name" "Offline $name model for RivPlayer" "$runtime" "$model" >PKGBUILD
 case "$name" in hy-mt) license=Apache-2.0 ;; russian) license=MIT ;; *) license=CC-BY-4.0 ;; esac
-printf 'license=(%q)\n' "$license" >>PKGBUILD
-declare -p inputs >>PKGBUILD
-cat >>PKGBUILD <<'PKG'
+{
+    printf 'license=(%q)\n' "$license"
+    declare -p inputs
+    cat <<'PKG'
 
 options=('!strip' '!debug')
 source=("${inputs[@]}")
@@ -90,6 +91,7 @@ package() {
     done
 }
 PKG
+} >>PKGBUILD
 # The pinned checksums above are also checked by makepkg before packaging.
 printf 'sha256sums=(%s %s %s)\n' "$hash" "$license_hash" "${notice_hash:-}" >>PKGBUILD
 PKGDEST="$out" makepkg --nodeps --force
