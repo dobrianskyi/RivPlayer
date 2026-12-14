@@ -72,8 +72,8 @@ use subtitle_translation::{
 
 const SEEK_OFFSET: f32 = 59.0;
 const VOLUME_STEP: f32 = 5.0;
-const WHEEL_SETTLE: Duration = Duration::from_millis(45);
-const WHEEL_MAX_WAIT: Duration = Duration::from_millis(140);
+const WHEEL_SETTLE: Duration = Duration::from_millis(12);
+const WHEEL_MAX_WAIT: Duration = Duration::from_millis(45);
 const LIBRARY_RETRY: Duration = Duration::from_millis(160);
 const MEDIA_EXTENSIONS: &[&str] = &[
     "mp4", "m4v", "m4a", "mkv", "mka", "webm", "mov", "avi", "ts", "m2ts", "mts", "mpg", "mpeg",
@@ -1000,6 +1000,10 @@ impl App {
     }
 
     fn seek_to(&mut self, time: f64) {
+        self.seek(time, false);
+    }
+
+    fn seek(&mut self, time: f64, manual: bool) {
         self.condense_preroll = false;
         self.wheel_seek = None;
         self.preview.cancel();
@@ -1012,7 +1016,11 @@ impl App {
             self.learning.cue_loop = None;
             self.sync_repeat();
         }
-        self.player.seek(time);
+        if manual {
+            self.player.seek_manual(time);
+        } else {
+            self.player.seek(time);
+        }
         self.learning.clear_follow();
         self.mpris_seeked = true;
         self.save_history(false);
@@ -1754,7 +1762,7 @@ impl App {
             (Key::L, 10.0),
         ] {
             if pressed(key) {
-                self.seek_to(position + delta);
+                self.seek(position + delta, true);
             }
         }
         for (key, delta) in [(Key::ArrowDown, -VOLUME_STEP), (Key::ArrowUp, VOLUME_STEP)] {
@@ -1780,7 +1788,7 @@ impl App {
             .enumerate()
             {
                 if pressed(key) {
-                    self.seek_to(duration * i as f64 / 10.0);
+                    self.seek(duration * i as f64 / 10.0, true);
                 }
             }
         }
@@ -2211,7 +2219,7 @@ impl App {
         let (seek, seek_hover) = seekbar(ui, track, display_position, duration, &mut self.drag);
         if let Some(seek) = seek {
             self.drag = None;
-            self.seek_to(seek);
+            self.seek(seek, true);
         } else if self.drag.is_some() {
             self.wheel_seek = None;
         }
@@ -3344,7 +3352,7 @@ impl eframe::App for App {
             if let Some(wait) = seek.due.checked_duration_since(Instant::now()) {
                 ctx.request_repaint_after(wait);
             } else {
-                self.seek_to(seek.target);
+                self.seek(seek.target, true);
             }
         }
         if self.drag.is_some() || self.wheel_seek.is_some() {

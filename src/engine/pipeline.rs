@@ -25,6 +25,8 @@ pub enum DecodeMode {
 #[derive(Clone, Copy, Default)]
 pub struct Options {
     pub position: f64,
+    /// Origin of a manual jump that may land on a nearby keyframe.
+    pub fast_seek_from: Option<f64>,
     pub video: Option<u32>,
     pub audio: Option<u32>,
     pub mode: DecodeMode,
@@ -93,6 +95,7 @@ impl From<&StreamInfo> for Track {
 
 #[derive(Clone, Debug)]
 pub struct Info {
+    pub seek_landing: Option<f64>,
     pub title: String,
     pub container: String,
     pub container_label: String,
@@ -481,7 +484,7 @@ fn decode(
     if !audio_only && options.mode == DecodeMode::Vaapi && backend != Some("VA-API") {
         bail!("VA-API could not initialize for this stream");
     }
-    let target = options.position.max(0.0);
+    let mut target = options.position.max(0.0);
     let mut external_error = None;
     let external = external_audio
         .filter(|_| video.is_some())
@@ -541,9 +544,47 @@ fn decode(
         // positioning at EOF. Exact reports from this demuxer need a scan.
         let flv = demux.format_name() == "flv";
         let ps = demux.format_name() == "mpegps";
-        if !ps
-            && matches!(demux.seek_to(main.index, ticks), Ok(actual) if actual < ticks || (!flv && actual == ticks))
+        let mut landed = (!ps)
+            .then(|| demux.seek_to(main.index, ticks).ok())
+            .flatten()
+            .filter(|&actual| actual < ticks || (!flv && actual == ticks));
+        if let (Some(origin), Some(actual)) = (options.fast_seek_from, landed)
+            && video.is_some()
+            && external_audio.is_none()
+            && decode_tracks == DecodeTracks::Playback
+            && matches!(demux.format_name(), "matroska" | "mov" | "mp4")
+            && duration.is_none_or(|end| target < end)
         {
+            // The index rounds down. Probe ahead when that would send a
+            // forward jump backwards or leave a long run of frames to decode.
+            let previous = seconds(actual, main.time_base) - start;
+            // Allow a second of playback between repeated jumps across a 10 s GOP.
+            let tolerance = (target - origin).abs().min(5.0) * 1.2 + 0.05;
+            let acceptable = |time: f64| {
+                time >= 0.0
+                    && (time - target).abs() <= tolerance
+                    && (time - origin) * (target - origin).signum() >= tolerance * 0.2
+            };
+            if acceptable(previous) {
+                target = previous;
+            } else {
+                let probe =
+                    ticks.saturating_add((tolerance * base.den as f64 / base.num as f64) as i64);
+                let next = demux
+                    .seek_to(main.index, probe)
+                    .ok()
+                    .map(|pts| seconds(pts, main.time_base) - start);
+                if let Some(next) = next.filter(|&t| acceptable(t)) {
+                    target = next;
+                } else {
+                    landed = demux
+                        .seek_to(main.index, ticks)
+                        .ok()
+                        .filter(|&pts| pts <= ticks);
+                }
+            }
+        }
+        if landed.is_some() {
             initial_packets.clear();
         } else if matches!(
             decode_tracks,
@@ -585,6 +626,7 @@ fn decode(
         }
     }
     let info = Info {
+        seek_landing: (target != options.position).then_some(target),
         title: source.title(),
         container: demux.format_name().to_owned(),
         container_label,

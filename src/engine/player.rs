@@ -461,6 +461,7 @@ impl Player {
             audio,
             mode: self.user_mode,
             track_fallback: true,
+            fast_seek_from: None,
         };
         self.wants_play = playing;
         self.restart(position);
@@ -513,6 +514,14 @@ impl Player {
             let end = self.duration().unwrap_or(f64::MAX);
             self.restart(position.clamp(0.0, end));
         }
+    }
+
+    pub fn seek_manual(&mut self, position: f64) {
+        if self.wants_play && self.repeat.is_none() {
+            self.options.fast_seek_from = Some(self.position());
+        }
+        self.seek(position);
+        self.options.fast_seek_from = None;
     }
 
     pub fn play_from(&mut self, position: f64) {
@@ -1036,6 +1045,11 @@ impl Player {
         while let Some(event) = self.session.as_ref().and_then(|s| s.events.try_recv().ok()) {
             match event {
                 Notice::Pipeline(Event::Info(info)) => {
+                    if let Some(position) = info.seek_landing {
+                        self.forward_seeked = true;
+                        self.options.position = position;
+                        self.clock.lock().unwrap().position = position;
+                    }
                     self.options.video = info.current_video;
                     self.external_audio_confirmed = info.external_audio.is_some();
                     if info.external_audio.is_none() {
