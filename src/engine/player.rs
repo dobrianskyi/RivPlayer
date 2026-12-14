@@ -1217,8 +1217,10 @@ impl Player {
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .epoch = self.transition_epoch;
                         } else {
+                            let opening = Instant::now();
                             match AudioOutput::open(rx, self.clock.clone()) {
                                 Ok(audio) => {
+                                    log::debug!("Audio output opened in {:.1?}", opening.elapsed());
                                     self.audio = Some(audio);
                                     if self.audio_recovery.attempts > 0 {
                                         log::info!("Audio reconnected at {:.3}s", self.position());
@@ -1297,6 +1299,7 @@ impl Player {
                     && started.elapsed() >= Duration::from_millis(120)))
         {
             self.stats.ready = started.elapsed();
+            log::debug!("First frame ready in {:.1?}", self.stats.ready);
             self.stats.window = None;
             self.start_pending = None;
             self.preroll = false;

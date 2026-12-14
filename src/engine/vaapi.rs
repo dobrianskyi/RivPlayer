@@ -57,6 +57,7 @@ impl VaDecoder {
     pub fn open(params: &CodecParameters, options: super::Options) -> Result<Self> {
         let id = params.codec_id.as_str();
         let family = if id == "h265" { "hevc" } else { id };
+        let started = std::time::Instant::now();
         let mut nodes = super::render_nodes();
         if let Some(device) = options.device {
             nodes.retain(|&id| id == device);
@@ -86,6 +87,10 @@ impl VaDecoder {
             })
             .context("No selected VA-API device exposes this codec")?;
         let direct = options.direct && options.render_node.is_none_or(|id| id == device);
+        log::debug!(
+            "VA-API renderD{device} opened for {family} in {:.1?} (DMA-BUF {direct})",
+            started.elapsed()
+        );
         if direct {
             display.reserve_presentation(if matches!(family, "av1" | "vp9") {
                 10
