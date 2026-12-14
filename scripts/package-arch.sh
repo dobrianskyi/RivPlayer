@@ -173,6 +173,9 @@ if [[ $mode == --portable || $mode == --portable-core ]]; then
     mv "$staging/unpack/usr/share/licenses" "$staging/$bundle/licenses"
     tar -C "$staging" -I 'gzip -1' -cf "$root/dist/$bundle.tar.gz" "$bundle"
 elif [[ $mode == --install ]]; then
-    sudo pacman -U --needed -- "${assets[@]}"
+    # Without a terminal (an agent or a launcher), pacman cannot ask to proceed.
+    confirm=()
+    [[ -t 0 ]] || confirm=(--noconfirm)
+    sudo pacman -U --needed "${confirm[@]}" -- "${assets[@]}"
 fi
 printf '%s\n' "${assets[@]}"
