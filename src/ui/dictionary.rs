@@ -7,7 +7,7 @@ use std::{
     collections::HashMap,
     io::Read,
     path::PathBuf,
-    sync::{LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex},
 };
 
 use anyhow::{Context, Result};
@@ -23,21 +23,15 @@ fn unpack() -> Result<Vec<u8>> {
 }
 
 fn folder() -> Result<PathBuf> {
-    Ok(std::env::var_os("XDG_DATA_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
-        .context("Local data directory is unavailable")?
-        .join("rivplayer"))
+    Ok(super::data_home()?.join("rivplayer"))
 }
 
 /// A new read-only connection. Unit tests keep the dictionary in memory.
 pub fn open() -> Result<Connection> {
     if cfg!(test) {
         let mut db = Connection::open_in_memory()?;
-        static BYTES: LazyLock<&'static [u8]> =
-            LazyLock::new(|| Box::leak(unpack().expect("dictionary").into_boxed_slice()));
-        db.deserialize_bytes(rusqlite::MAIN_DB, *BYTES)?;
+        static BYTES: LazyLock<Vec<u8>> = LazyLock::new(|| unpack().expect("dictionary"));
+        db.deserialize_bytes(rusqlite::MAIN_DB, &BYTES)?;
         return Ok(db);
     }
     let dir = folder()?;
@@ -69,28 +63,29 @@ pub fn shared() -> std::sync::MutexGuard<'static, Connection> {
 }
 
 /// Every row of a query as owned strings, kept for the whole run.
-pub fn rows<const N: usize>(sql: &str) -> Vec<[&'static str; N]> {
+pub fn rows<const N: usize>(sql: &str) -> Vec<[Arc<str>; N]> {
     interned_rows(&mut Default::default(), sql)
 }
 pub fn interned_rows<const N: usize>(
-    intern: &mut std::collections::HashSet<&'static str>,
+    intern: &mut std::collections::HashSet<Arc<str>>,
     sql: &str,
-) -> Vec<[&'static str; N]> {
+) -> Vec<[Arc<str>; N]> {
     let db = shared();
     let mut stmt = db.prepare(sql).expect("dictionary query");
     stmt.query_map([], |row| {
-        let mut fields = [""; N];
-        for (i, field) in fields.iter_mut().enumerate() {
+        let mut fields = Vec::with_capacity(N);
+        for i in 0..N {
             let value = row.get::<_, String>(i)?;
-            *field = if let Some(&known) = intern.get(value.as_str()) {
-                known
+            let field = if let Some(known) = intern.get(value.as_str()) {
+                Arc::clone(known)
             } else {
-                let text: &'static str = Box::leak(value.into_boxed_str());
-                intern.insert(text);
+                let text: Arc<str> = value.into();
+                intern.insert(text.clone());
                 text
             };
+            fields.push(field);
         }
-        Ok(fields)
+        Ok(fields.try_into().unwrap())
     })
     .expect("dictionary query")
     .collect::<rusqlite::Result<_>>()
@@ -114,7 +109,11 @@ pub fn examples(word: &str, pos: &str, meaning: &str) -> Vec<(String, String)> {
     type Pairs = Vec<(String, String)>;
     static CACHE: LazyLock<Mutex<HashMap<Key, Pairs>>> = LazyLock::new(Default::default);
     let key = (word.to_owned(), pos.to_owned(), meaning.to_owned());
-    if let Some(found) = CACHE.lock().unwrap().get(&key) {
+    if let Some(found) = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+    {
         return found.clone();
     }
     let items = |text: &str| {
@@ -149,7 +148,9 @@ pub fn examples(word: &str, pos: &str, meaning: &str) -> Vec<(String, String)> {
         .map(|(_, _, en, ru)| (en, ru))
         .take(2)
         .collect::<Vec<_>>();
-    let mut cache = CACHE.lock().unwrap();
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if cache.len() >= 512 {
         cache.clear();
     }
@@ -159,8 +160,9 @@ pub fn examples(word: &str, pos: &str, meaning: &str) -> Vec<(String, String)> {
 
 #[test]
 fn dictionary_has_meanings_readings_and_authored_examples() {
-    let [meaning] = rows::<1>("SELECT meaning FROM senses WHERE word='big' AND pos='adjective'")[0];
-    let [ru] = rows::<1>("SELECT ru FROM pronunciation WHERE word='hello'")[0];
+    let [meaning] =
+        &rows::<1>("SELECT meaning FROM senses WHERE word='big' AND pos='adjective'")[0];
+    let [ru] = &rows::<1>("SELECT ru FROM pronunciation WHERE word='hello'")[0];
     assert!(!ru.is_empty());
     let pairs = examples("big", "adjective", meaning);
     assert!(

@@ -69,13 +69,7 @@ impl Library {
     }
 
     fn path() -> Result<PathBuf> {
-        let data = std::env::var_os("XDG_DATA_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
-            })
-            .context("Local data directory is unavailable")?;
+        let data = super::data_home()?;
         let path = data.join("rivplayer/library.sqlite3");
         let legacy = data.join("rvideoplayer/library.sqlite3");
         if !path.try_exists()? && legacy.try_exists()? {
@@ -205,8 +199,7 @@ impl Library {
         Self::init(Connection::open_in_memory()?)
     }
 
-    fn init(mut db: Connection) -> Result<Self> {
-        db.busy_timeout(Duration::ZERO)?;
+    fn create_tables(db: &Connection) -> Result<()> {
         db.execute_batch(
             "PRAGMA foreign_keys = ON;
              CREATE TABLE IF NOT EXISTS cue_translations (engine TEXT NOT NULL, target TEXT NOT NULL, source TEXT NOT NULL, translated TEXT NOT NULL, PRIMARY KEY(engine,target,source));
@@ -284,6 +277,9 @@ impl Library {
                  loop_b REAL
              );",
         )?;
+        Ok(())
+    }
+    fn migrate(db: &mut Connection) -> Result<()> {
         let schema = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for (table, column, definition) in [
             (
@@ -424,6 +420,17 @@ impl Library {
             }
         }
         schema.commit()?;
+        Ok(())
+    }
+    fn init(mut db: Connection) -> Result<Self> {
+        db.busy_timeout(Duration::from_millis(80))?;
+        // Positions and settings are saved from the UI thread. A write-ahead
+        // log with NORMAL sync commits without waiting for the disk and stays
+        // consistent after a crash; only the last few writes can be lost.
+        let _: String = db.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+        db.pragma_update(None, "synchronous", "NORMAL")?;
+        Self::create_tables(&db)?;
+        Self::migrate(&mut db)?;
         for table in ["history", "items", "favorites"] {
             db.execute_batch(&format!(
                 "CREATE TRIGGER IF NOT EXISTS {table}_prune_details AFTER DELETE ON {table}
@@ -439,7 +446,6 @@ impl Library {
             "INSERT OR IGNORE INTO playlists (id, name) VALUES (?1, 'Default Playlist')",
             [DEFAULT_PLAYLIST],
         )?;
-        db.busy_timeout(Duration::from_millis(80))?;
         Ok(Self(db))
     }
 
@@ -988,6 +994,21 @@ fn overlay_zoom(zoom: i64) -> i8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_library_commits_through_a_write_ahead_log() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("library.sqlite3");
+        let db = Library::init(Connection::open(&path)?)?;
+        let mode: String =
+            db.0.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        let sync: i64 = db.0.query_row("PRAGMA synchronous", [], |row| row.get(0))?;
+        assert_eq!((mode.as_str(), sync), ("wal", 1));
+        // A second instance reads settings while this one is open.
+        let reader = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Library::read_hardware_acceleration(&reader)?;
+        Ok(())
+    }
 
     #[test]
     fn sidebar_and_mouse_preferences_survive_reopening() -> Result<()> {

@@ -8,6 +8,7 @@ use std::{
 use super::subtitle_translation::Engine;
 use anyhow::{Context, Result, ensure};
 use rivplayer::engine::{Cue, read_sidecar, srt_block};
+use rivplayer::files::{parent, publish, revisions};
 use tempfile::NamedTempFile;
 
 pub struct Checkpoint {
@@ -21,19 +22,6 @@ pub struct Checkpoint {
     _lock: File,
 }
 
-pub(super) fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut temp = NamedTempFile::new_in(parent)?;
-    temp.write_all(bytes)?;
-    temp.as_file().sync_all()?;
-    temp.persist(path)?;
-    File::open(parent)?.sync_all()?;
-    Ok(())
-}
-
 impl Checkpoint {
     pub fn open(video: &Path, cues: &[Cue], engine: Engine) -> Result<(Self, Vec<Cue>)> {
         let lock = File::open(video)?;
@@ -44,13 +32,7 @@ impl Checkpoint {
             Engine::Mozilla => "mozilla.translation-work",
         });
         fs::create_dir_all(&directory)?;
-        File::open(
-            directory
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new(".")),
-        )?
-        .sync_all()?;
+        File::open(parent(&directory))?.sync_all()?;
         let source = serde_json::to_vec(
             &cues
                 .iter()
@@ -150,20 +132,13 @@ impl Checkpoint {
     pub fn finish(&self, video: &Path) -> Result<PathBuf> {
         self.sync()?;
         // Link the already synced SRT without overwriting any previous export.
-        for revision in 1.. {
-            let suffix = if revision == 1 {
-                format!("{}.srt", self.engine.suffix())
-            } else {
-                format!("{}-{revision}.srt", self.engine.suffix())
-            };
-            let output = video.with_extension(suffix);
+        for output in revisions(video, self.engine.suffix()) {
             match fs::hard_link(&self.partial, &output) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 // Removable media may not support hard links.
                 Err(_) => {
-                    let parent = self.directory.parent().unwrap();
-                    let mut temp = NamedTempFile::new_in(parent)?;
+                    let mut temp = NamedTempFile::new_in(parent(&self.directory))?;
                     std::io::copy(&mut File::open(&self.partial)?, &mut temp)?;
                     temp.as_file().sync_all()?;
                     match temp.persist_noclobber(&output) {
@@ -173,12 +148,7 @@ impl Checkpoint {
                     }
                 }
             }
-            let parent = self
-                .directory
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            File::open(parent)?.sync_all()?;
+            File::open(parent(&self.directory))?.sync_all()?;
             // Best effort after publication. Never remove a different track's progress.
             if fs::remove_file(&self.partial).is_ok() {
                 let _ = fs::remove_file(&self.manifest);

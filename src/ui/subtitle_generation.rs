@@ -2,11 +2,9 @@ use std::{
     env,
     fs::File,
     io::{self, BufWriter, Read, Seek, SeekFrom, Write},
-    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Arc,
         atomic::{AtomicBool, Ordering::Relaxed},
         mpsc::{self, Receiver},
     },
@@ -65,7 +63,7 @@ pub struct Job {
     pub media_generation: u64,
     pub updates: Receiver<Update>,
     pub progress: Progress,
-    cancel: Arc<AtomicBool>,
+    cancel: rivplayer::worker::Cancellation,
     worker: Option<thread::JoinHandle<()>>,
 }
 
@@ -78,23 +76,20 @@ impl Job {
         ctx: egui::Context,
     ) -> Result<Self> {
         let (send, updates) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let worker_cancel = cancel.clone();
+        let cancel = rivplayer::worker::Cancellation::default();
+        let worker_cancel = cancel.flag();
         let worker_track = track.clone();
-        let worker = thread::Builder::new()
-            .name("subtitle-generation".into())
-            .spawn(move || {
-                rivplayer::source::background_io();
-                let update = |event| {
-                    let _ = send.send(event);
-                    ctx.request_repaint();
-                };
-                let result = generate(&path, &worker_track, model, &worker_cancel, |progress| {
-                    update(Update::Progress(progress));
-                });
-                update(Update::Finished(result));
-            })
-            .context("Starting subtitle generation")?;
+        let worker = rivplayer::worker::spawn("subtitle-generation", move || {
+            let update = |event| {
+                let _ = send.send(event);
+                ctx.request_repaint();
+            };
+            let result = generate(&path, &worker_track, model, &worker_cancel, |progress| {
+                update(Update::Progress(progress));
+            });
+            update(Update::Finished(result));
+        })
+        .context("Starting subtitle generation")?;
         Ok(Self {
             track,
             media_generation,
@@ -106,11 +101,11 @@ impl Job {
     }
 
     pub fn cancel(&self) {
-        self.cancel.store(true, Relaxed);
+        self.cancel.cancel();
     }
 
     pub fn cancelling(&self) -> bool {
-        self.cancel.load(Relaxed)
+        self.cancel.is_cancelled()
     }
 
     pub fn stop(mut self) {
@@ -118,12 +113,6 @@ impl Job {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
-    }
-}
-
-impl Drop for Job {
-    fn drop(&mut self) {
-        self.cancel();
     }
 }
 
@@ -167,19 +156,7 @@ fn generate(
         .stdin(Stdio::from(audio))
         .stdout(Stdio::from(output.as_file().try_clone()?))
         .stderr(stderr);
-    let parent = std::process::id();
-    // The worker normally reaps the process. Stop it on application exit as well.
-    unsafe {
-        command.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            if libc::getppid() as u32 != parent {
-                return Err(io::Error::from_raw_os_error(libc::ESRCH));
-            }
-            Ok(())
-        });
-    }
+    super::stop_with_parent(&mut command);
     let mut child = command.spawn().context("Starting the bundled wavo")?;
     drop(command);
     let status = loop {
@@ -307,33 +284,16 @@ fn recognition_percent(log: &str) -> Option<u8> {
 
 fn publish(output: tempfile::NamedTempFile, path: &Path) -> Result<PathBuf> {
     let canonical = path.with_extension("srt");
-    let mut output = match output.persist_noclobber(&canonical) {
-        Ok(_) => return Ok(canonical),
-        Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => err.file,
-        Err(err) => return Err(err.error).context("Saving generated subtitles"),
-    };
-    for n in 1.. {
-        let version = path.with_extension(format!("{n}.srt"));
-        match output.persist_noclobber(&version) {
-            Ok(_) => {
-                // The completed output and the previous SRT exchange names atomically.
-                let can_exchange = std::fs::symlink_metadata(&canonical)
-                    .is_ok_and(|file| file.is_file() || file.is_symlink());
-                if can_exchange
-                    && renameat_with(CWD, &version, CWD, &canonical, RenameFlags::EXCHANGE).is_ok()
-                {
-                    return Ok(canonical);
-                }
-                return Ok(version);
-            }
-            Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => output = err.file,
-            Err(err) => {
-                return Err(err.error)
-                    .with_context(|| format!("Saving subtitles to {}", version.display()));
-            }
-        }
+    let version = rivplayer::files::persist_revision(output, path, "")
+        .context("Saving generated subtitles")?;
+    if version != canonical
+        && std::fs::symlink_metadata(&canonical)
+            .is_ok_and(|file| file.is_file() || file.is_symlink())
+        && renameat_with(CWD, &version, CWD, &canonical, RenameFlags::EXCHANGE).is_ok()
+    {
+        return Ok(canonical);
     }
-    unreachable!("The subtitle filename iterator is unbounded")
+    Ok(version)
 }
 
 fn write_audio(

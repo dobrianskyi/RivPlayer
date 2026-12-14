@@ -2,10 +2,8 @@ use std::{collections::BTreeMap, fs, io, path::Path};
 
 use anyhow::{Context, Result};
 
-use super::{
-    subtitle_translation::{Engine, Language},
-    translation_checkpoint::publish,
-};
+use super::subtitle_translation::{Engine, Language};
+use rivplayer::files::{parent, replace};
 
 type Translations = BTreeMap<String, BTreeMap<String, BTreeMap<String, String>>>;
 
@@ -35,7 +33,6 @@ pub fn lookup(
         return Ok(Some(text.clone()));
     }
     // Old versions shared a cache without video IDs. Recover only exact matches on use.
-
     if let Some(text) = &legacy {
         save(video, engine, target, source, text)?;
     }
@@ -51,11 +48,7 @@ pub fn save(
 ) -> Result<()> {
     let path = video.with_added_extension("translations.json");
     // Lock a stable inode across read/modify/rename, including simultaneous first writes.
-    let parent = video
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let lock = fs::File::open(parent)?;
+    let lock = fs::File::open(parent(video))?;
     lock.lock()?;
     let mut all = read(&path)?;
     all.entry(engine.name().into())
@@ -63,7 +56,8 @@ pub fn save(
         .entry(target.name().into())
         .or_default()
         .insert(source.into(), text.into());
-    publish(&path, &serde_json::to_vec_pretty(&all)?)
+    // A phrase cache: the rename is atomic and its durability is not needed.
+    replace(&path, &serde_json::to_vec_pretty(&all)?)
         .with_context(|| format!("Saving {}", path.display()))
 }
 

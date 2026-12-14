@@ -1,25 +1,26 @@
-use std::{collections::HashMap, sync::LazyLock};
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock},
+};
 
 use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Stroke, pos2, vec2};
 
 use super::learning::Command;
 
-#[derive(Clone, Copy)]
 struct SenseEntry {
-    pos: &'static str,
-    translation: &'static str,
+    pos: Arc<str>,
+    translation: Arc<str>,
 }
 
-#[derive(Clone, Copy)]
 struct Reading {
-    ipa: &'static str,
-    russian: &'static str,
+    ipa: Arc<str>,
+    russian: Arc<str>,
 }
 
 struct Dictionary {
-    entries: HashMap<&'static str, Vec<SenseEntry>>,
-    forms: HashMap<&'static str, &'static str>,
-    ipa: HashMap<(&'static str, &'static str), Reading>,
+    entries: HashMap<Arc<str>, Vec<SenseEntry>>,
+    forms: HashMap<Arc<str>, Arc<str>>,
+    ipa: HashMap<Arc<str>, Vec<(Arc<str>, Reading)>>,
 }
 
 /// Loaded from the shared dictionary database (see dictionary.rs): senses in
@@ -54,23 +55,34 @@ static DICTIONARY: LazyLock<Dictionary> = LazyLock::new(|| {
         .into_iter()
         .map(|[word, ipa, russian]| (word, Reading { ipa, russian }))
         .collect();
-    let mut ipa = HashMap::new();
+    let mut ipa = HashMap::<_, Vec<(Arc<str>, Reading)>>::new();
     for [word, pos, sense_ipa] in
         interned_rows(&mut pool, "SELECT word,pos,ipa FROM senses WHERE ipa<>''")
     {
         // The Russian reading belongs to one IPA; another one (a noun stressed
         // differently) is shown without it.
         let russian = readings
-            .get(word)
+            .get(&word)
             .filter(|reading| reading.ipa == sense_ipa)
-            .map_or("", |reading| reading.russian);
-        ipa.entry((word, pos)).or_insert(Reading {
-            ipa: sense_ipa,
-            russian,
-        });
+            .map(|reading| reading.russian.clone())
+            .unwrap_or_default();
+        let variants = ipa.entry(word).or_default();
+        if !variants.iter().any(|(p, _)| p == &pos) {
+            variants.push((
+                pos,
+                Reading {
+                    ipa: sense_ipa,
+                    russian,
+                },
+            ));
+        }
     }
+    // One shared key marks the reading that applies to every part of speech.
+    let any: Arc<str> = "".into();
     for (word, reading) in readings {
-        ipa.insert((word, ""), reading);
+        ipa.entry(word)
+            .or_default()
+            .insert(0, (any.clone(), reading));
     }
     Dictionary {
         entries,
@@ -82,8 +94,7 @@ static DICTIONARY: LazyLock<Dictionary> = LazyLock::new(|| {
 pub fn warm_dictionary() {
     static START: std::sync::Once = std::sync::Once::new();
     START.call_once(|| {
-        std::thread::spawn(|| {
-            rivplayer::source::background_io();
+        rivplayer::worker::detached("dictionary", || {
             LazyLock::force(&DICTIONARY);
         });
     });
@@ -92,16 +103,20 @@ pub fn warm_dictionary() {
 impl Dictionary {
     fn pronunciation(&self, spoken: &str, pos: &str) -> Option<String> {
         let word = spoken.to_ascii_lowercase().replace('’', "'");
-        let reading = self
-            .ipa
-            .get(&(word.as_str(), pos))
-            .or_else(|| self.ipa.get(&(word.as_str(), "")));
+        let find = |word: &str, pos: &str| {
+            self.ipa
+                .get(word)?
+                .iter()
+                .find(|(p, _)| p.as_ref() == pos)
+                .map(|(_, r)| r)
+        };
+        let reading = find(&word, pos).or_else(|| find(&word, ""));
         let (ipa, russian) = if let Some(reading) = reading {
-            (reading.ipa.to_owned(), reading.russian.to_owned())
+            (reading.ipa.to_string(), reading.russian.to_string())
         } else {
             let parts = word
                 .split_whitespace()
-                .map(|part| self.ipa.get(&(part, "")))
+                .map(|part| find(part, ""))
                 .collect::<Option<Vec<_>>>()?;
             let phonemes = parts
                 .iter()
@@ -111,7 +126,7 @@ impl Dictionary {
             let russian = if parts.iter().all(|part| !part.russian.is_empty()) {
                 parts
                     .iter()
-                    .map(|part| part.russian)
+                    .map(|part| part.russian.as_ref())
                     .collect::<Vec<_>>()
                     .join(" ")
             } else {
@@ -126,9 +141,18 @@ impl Dictionary {
         })
     }
 
-    fn lookup(&self, word: &str) -> Option<&'static str> {
-        let exact = |key: &str| self.entries.get_key_value(key).map(|(&lemma, _)| lemma);
-        if let Some(lemma) = self.forms.get(word).copied().or_else(|| exact(word)) {
+    fn lookup(&self, word: &str) -> Option<&str> {
+        let exact = |key: &str| {
+            self.entries
+                .get_key_value(key)
+                .map(|(lemma, _)| lemma.as_ref())
+        };
+        if let Some(lemma) = self
+            .forms
+            .get(word)
+            .map(AsRef::as_ref)
+            .or_else(|| exact(word))
+        {
             return Some(lemma);
         }
         for (suffix, ending) in [
@@ -274,7 +298,11 @@ fn tokens(line: &str) -> Vec<Token> {
         };
         let sense = lemma
             .and_then(|key| DICTIONARY.entries.get(key))
-            .and_then(|senses| senses.iter().position(|entry| entry.pos == preferred))
+            .and_then(|senses| {
+                senses
+                    .iter()
+                    .position(|entry| entry.pos.as_ref() == preferred)
+            })
             .unwrap_or(0);
         result.push(Token {
             start,
@@ -313,11 +341,15 @@ pub fn word_meanings(word: &str) -> Vec<(&'static str, String)> {
             entries
                 .iter()
                 .map(|entry| {
-                    let example = super::dictionary::examples(lemma, entry.pos, entry.translation)
-                        .into_iter()
-                        .next()
-                        .map_or(String::new(), |(en, _)| en);
-                    (entry.translation, example)
+                    let example = super::dictionary::examples(
+                        lemma,
+                        entry.pos.as_ref(),
+                        entry.translation.as_ref(),
+                    )
+                    .into_iter()
+                    .next()
+                    .map_or(String::new(), |(en, _)| en);
+                    (entry.translation.as_ref(), example)
                 })
                 .collect()
         })
@@ -328,8 +360,12 @@ pub fn pronunciation(word: &str, meaning: &str) -> Option<String> {
     let pos = DICTIONARY
         .lookup(word)
         .and_then(|lemma| DICTIONARY.entries.get(lemma))
-        .and_then(|entries| entries.iter().find(|entry| entry.translation == meaning))
-        .map_or("", |entry| entry.pos);
+        .and_then(|entries| {
+            entries
+                .iter()
+                .find(|entry| entry.translation.as_ref() == meaning)
+        })
+        .map_or("", |entry| entry.pos.as_ref());
     DICTIONARY.pronunciation(word, pos)
 }
 
@@ -447,7 +483,7 @@ fn word_card(ui: &mut egui::Ui, token: &Token, entries: Option<&[SenseEntry]>, e
                 }
                 let pos = entries
                     .and_then(|senses| senses.get(token.sense))
-                    .map_or("", |entry| entry.pos);
+                    .map_or("", |entry| entry.pos.as_ref());
                 if let Some(ipa) = DICTIONARY.pronunciation(&spoken, pos) {
                     ui.label(
                         RichText::new(ipa)
@@ -463,12 +499,12 @@ fn word_card(ui: &mut egui::Ui, token: &Token, entries: Option<&[SenseEntry]>, e
     });
     if let Some(entries) = entries {
         for entry in entries {
-            let name = if entry.pos == "phraseologicalUnit" {
+            let name = if entry.pos.as_ref() == "phraseologicalUnit" {
                 "expression"
             } else {
-                entry.pos
+                entry.pos.as_ref()
             };
-            let color = part_color(entry.pos).unwrap_or(Color32::LIGHT_GRAY);
+            let color = part_color(entry.pos.as_ref()).unwrap_or(Color32::LIGHT_GRAY);
             let mut job = egui::text::LayoutJob::default();
             job.append(
                 name,
@@ -481,14 +517,18 @@ fn word_card(ui: &mut egui::Ui, token: &Token, entries: Option<&[SenseEntry]>, e
                 },
             );
             job.append(
-                &format!("  {}", entry.translation),
+                &format!("  {}", entry.translation.as_ref()),
                 0.,
                 egui::TextFormat::simple(FontId::proportional(14.), Color32::WHITE),
             );
             ui.label(job);
             // Authored bilingual pairs only (no Tatoeba): English, then Russian.
             if let Some(lemma) = token.lemma {
-                for (en, ru) in super::dictionary::examples(lemma, entry.pos, entry.translation) {
+                for (en, ru) in super::dictionary::examples(
+                    lemma,
+                    entry.pos.as_ref(),
+                    entry.translation.as_ref(),
+                ) {
                     ui.label(RichText::new(en).italics());
                     ui.label(RichText::new(ru).color(Color32::from_gray(175)));
                 }
@@ -596,7 +636,7 @@ pub fn paint(
                     let color = if token.lemma.unwrap().contains(' ') {
                         Some(EXPRESSION_COLOR)
                     } else {
-                        part_color(entries[token.sense].pos)
+                        part_color(&entries[token.sense].pos)
                     };
                     if let Some(color) = color {
                         let thickness = (area.height() * 0.12).clamp(3., 5.);
@@ -617,7 +657,7 @@ pub fn paint(
                 {
                     action = Some(Action::Save(
                         lemma.into(),
-                        entries[token.sense].translation.into(),
+                        entries[token.sense].translation.to_string(),
                         english.clone(),
                     ));
                 }
@@ -958,11 +998,11 @@ mod tests {
         assert_eq!(phrase.lemma, Some("take off"));
         assert_eq!((phrase.start, phrase.end), (3, 11));
         let senses = &DICTIONARY.entries["run"];
-        assert_eq!(senses[words[3].sense].pos, "verb");
-        assert_eq!(senses[words[5].sense].pos, "noun");
+        assert_eq!(senses[words[3].sense].pos.as_ref(), "verb");
+        assert_eq!(senses[words[5].sense].pos.as_ref(), "noun");
         // Examples are authored pairs with a translation.
-        let hello = DICTIONARY.entries["hello"][0];
-        let pairs = super::super::dictionary::examples("hello", hello.pos, hello.translation);
+        let hello = &DICTIONARY.entries["hello"][0];
+        let pairs = super::super::dictionary::examples("hello", &hello.pos, &hello.translation);
         assert!(
             pairs
                 .iter()

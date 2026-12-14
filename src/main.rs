@@ -1,4 +1,5 @@
 mod inspect;
+mod logging;
 mod ui;
 
 use std::path::PathBuf;
@@ -11,16 +12,18 @@ fn main() -> Result<()> {
     let mut paths = Vec::new();
     let mut options = Options::default();
     let mut check = false;
+    let mut verbose = false;
     let mut literal = false;
     let mut position_explicit = false;
     while let Some(arg) = args.next() {
         match arg.to_str().filter(|_| !literal) {
             Some("--help" | "-h") => {
                 println!(
-                    "RivPlayer [--software | --vaapi] [FILE]\nRivPlayer --check [--software | --vaapi] [--seek SECONDS] [--video-track ID] [--audio-track ID] FILE…"
+                    "RivPlayer [--verbose] [--software | --vaapi] [FILE]\nRivPlayer --check [--software | --vaapi] [--seek SECONDS] [--video-track ID] [--audio-track ID] FILE…"
                 );
                 return Ok(());
             }
+            Some("--verbose") => verbose = true,
             Some("--check") => check = true,
             Some("--video-track" | "--audio-track") => {
                 let index = args
@@ -54,6 +57,7 @@ fn main() -> Result<()> {
             _ => paths.push(PathBuf::from(arg)),
         }
     }
+    let _log = logging::init(verbose, !check);
     if check {
         ensure!(!paths.is_empty(), "--check requires at least one file");
         if options.mode == DecodeMode::Auto {

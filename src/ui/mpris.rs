@@ -162,7 +162,10 @@ impl MediaControls {
         if self.changes.is_closed() {
             return;
         }
-        let mut state = self.state.lock().unwrap();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Instant::now();
         let metadata = state.track.as_ref().map(|t| t.generation) != media.map(|m| m.0);
         let duration = duration.map(micros);
@@ -399,35 +402,68 @@ impl Transport {
     }
     #[zbus(property)]
     fn playback_status(&self) -> &str {
-        self.state.lock().unwrap().playback.status.name()
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .playback
+            .status
+            .name()
     }
     #[zbus(property)]
     fn metadata(&self) -> Properties {
-        self.state.lock().unwrap().metadata()
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .metadata()
     }
     #[zbus(property(emits_changed_signal = "false"))]
     fn position(&self) -> i64 {
-        micros(self.state.lock().unwrap().position(Instant::now()))
+        micros(
+            self.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .position(Instant::now()),
+        )
     }
     #[zbus(property)]
     fn can_go_next(&self) -> bool {
-        self.state.lock().unwrap().playback.next
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .playback
+            .next
     }
     #[zbus(property)]
     fn can_go_previous(&self) -> bool {
-        self.state.lock().unwrap().playback.previous
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .playback
+            .previous
     }
     #[zbus(property)]
     fn can_play(&self) -> bool {
-        self.state.lock().unwrap().playback.can_play
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .playback
+            .can_play
     }
     #[zbus(property)]
     fn can_pause(&self) -> bool {
-        self.state.lock().unwrap().playback.can_play
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .playback
+            .can_play
     }
     #[zbus(property)]
     fn can_seek(&self) -> bool {
-        self.state.lock().unwrap().playback.can_seek
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .playback
+            .can_seek
     }
     #[zbus(property(emits_changed_signal = "false"))]
     fn can_control(&self) -> bool {
@@ -471,7 +507,11 @@ impl Transport {
     }
     #[zbus(property)]
     fn rate(&self) -> f64 {
-        self.state.lock().unwrap().playback.rate
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .playback
+            .rate
     }
     #[zbus(property)]
     async fn set_rate(&self, rate: f64) -> fdo::Result<()> {
@@ -490,7 +530,11 @@ impl Transport {
     }
     #[zbus(property)]
     fn volume(&self) -> f64 {
-        self.state.lock().unwrap().playback.volume
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .playback
+            .volume
     }
     #[zbus(property)]
     async fn set_volume(&self, volume: f64) -> fdo::Result<()> {

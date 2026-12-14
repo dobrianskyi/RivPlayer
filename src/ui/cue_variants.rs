@@ -228,7 +228,12 @@ impl Variants {
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        self.selected.insert(key, (engine, text));
+        if text.is_empty() {
+            // Neither a saved alternative nor an installed engine.
+            self.selected.remove(&key);
+        } else {
+            self.selected.insert(key, (engine, text));
+        }
         Ok(())
     }
 }

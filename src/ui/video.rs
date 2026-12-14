@@ -139,7 +139,9 @@ pub fn paint(
     painter.add(egui::PaintCallback {
         rect,
         callback: Arc::new(egui_glow::CallbackFn::new(move |_, painter| {
-            let mut render = renderer.lock().unwrap();
+            let mut render = renderer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Err(err) = render.draw(painter.gl(), &picture, serial) {
                 render.error = Some(err.to_string());
             }
@@ -291,6 +293,15 @@ impl Renderer {
         let format = picture.format;
         let native_p010 = picture.p010 && self.normalized_16;
         let (layout, bits) = pixel_layout(picture, native_p010)?;
+        #[cfg(feature = "vaapi")]
+        let (x, y) = picture.dma.as_ref().map_or((0, 0), |f| f.origin);
+        #[cfg(not(feature = "vaapi"))]
+        let (x, y) = (0u32, 0u32);
+        let width = x.checked_add(picture.width).context("Invalid crop width")?;
+        let height = y
+            .checked_add(picture.height)
+            .context("Invalid crop height")?;
+        ensure!(width > 0 && height > 0, "Empty video frame");
         let planes = picture.frame.image_planes();
         let used = match layout {
             1 | 2 | 7 | 8 => 2,
@@ -300,10 +311,10 @@ impl Renderer {
         #[cfg(feature = "vaapi")]
         if let Some(frame) = &picture.dma {
             self.geometry = [(0, 0, 0); 3];
-            let (x, y) = frame.origin;
+
             for i in 0..2 {
                 let (w, h) = format
-                    .plane_dimensions(i, x + picture.width, y + picture.height)
+                    .plane_dimensions(i, width, height)
                     .context("Invalid DMA dimensions")?;
                 if !self
                     .importer
@@ -446,12 +457,8 @@ impl Renderer {
 
         let (kr, kb) = coefficients(picture);
         let (offset, gain, center, chroma_gain) = sample_range(picture, bits);
-        #[cfg(feature = "vaapi")]
-        let (x, y) = picture.dma.as_ref().map_or((0, 0), |f| f.origin);
-        #[cfg(not(feature = "vaapi"))]
-        let (x, y) = (0, 0);
-        let u = x as f32 / (x + picture.width) as f32;
-        let v = y as f32 / (y + picture.height) as f32;
+        let u = x as f32 / width as f32;
+        let v = y as f32 / height as f32;
         // SAFETY: these uniform locations belong to the bound video shader.
         unsafe {
             gl.uniform_4_f32(self.uniforms.crop.as_ref(), u, v, 1. - u, 1. - v);

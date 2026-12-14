@@ -1,7 +1,6 @@
 use std::{
     path::PathBuf,
     sync::mpsc::{self, Receiver, TryRecvError},
-    thread,
     time::{Duration, Instant},
 };
 
@@ -71,28 +70,26 @@ impl Job {
         ctx: egui::Context,
     ) -> Result<Self> {
         let (send, updates) = mpsc::channel();
-        thread::Builder::new()
-            .name("subtitle-optimization".into())
-            .spawn(move || {
-                let update = |event| {
-                    let sent = send.send(event).is_ok();
-                    if sent {
-                        ctx.request_repaint();
-                    }
-                    sent
-                };
-                let optimized = OptimizedCaptions::new(&cues, |percent| {
-                    update(Update::Progress((u16::from(percent) * 9 / 10) as u8));
-                });
-                if optimized.cues.len() < cues.len() {
-                    if update(Update::Progress(90)) {
-                        update(Update::Finished(optimized.save(&video).map(Some)));
-                    }
-                } else {
-                    update(Update::Finished(Ok(None)));
+        rivplayer::worker::spawn("subtitle-optimization", move || {
+            let update = |event| {
+                let sent = send.send(event).is_ok();
+                if sent {
+                    ctx.request_repaint();
                 }
-            })
-            .context("Starting subtitle optimization")?;
+                sent
+            };
+            let optimized = OptimizedCaptions::new(&cues, |percent| {
+                update(Update::Progress((u16::from(percent) * 9 / 10) as u8));
+            });
+            if optimized.cues.len() < cues.len() {
+                if update(Update::Progress(90)) {
+                    update(Update::Finished(optimized.save(&video).map(Some)));
+                }
+            } else {
+                update(Update::Finished(Ok(None)));
+            }
+        })
+        .context("Starting subtitle optimization")?;
         Ok(Self {
             original,
             updates,

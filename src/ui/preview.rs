@@ -5,7 +5,6 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    thread,
     time::{Duration, Instant},
 };
 
@@ -56,8 +55,7 @@ impl Preview {
         let (tx, pending) = bounded::<Request>(1);
         let worker = pending.clone();
         let (ready, result) = unbounded();
-        thread::spawn(move || {
-            rivplayer::source::background_io();
+        rivplayer::worker::detached("seek-preview", move || {
             while let Ok(request) = worker.recv() {
                 let Request { key, cancelled, .. } = &request;
                 if cancelled.load(Ordering::Relaxed) {

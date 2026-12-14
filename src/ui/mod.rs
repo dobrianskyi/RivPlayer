@@ -1,5 +1,6 @@
 mod captions_view;
 mod chrome;
+mod media_files;
 mod menu;
 use captions_view::{BitmapOverlay, caption_bottom};
 use chrome::wheel_step;
@@ -88,7 +89,7 @@ const MEDIA_EXTENSIONS: &[&str] = &[
 
 pub fn launch(path: Option<PathBuf>, mut options: Options, position_explicit: bool) -> Result<()> {
     let hardware_acceleration = Library::startup_hardware_acceleration().unwrap_or_else(|err| {
-        eprintln!(
+        log::warn!(
             "Unable to read the hardware acceleration setting. Using software rendering. {err:#}"
         );
         false
@@ -201,38 +202,124 @@ struct WheelSeek {
     due: Instant,
 }
 
-struct App {
+fn data_home() -> Result<PathBuf> {
+    rivplayer::files::xdg_dir("XDG_DATA_HOME", ".local/share")
+        .context("Local data directory is unavailable")
+}
+
+/// Ends a helper process together with the player, including after a crash
+/// or SIGKILL, and covers the race between fork and prctl.
+fn stop_with_parent(command: &mut Command) {
+    let parent = std::process::id();
+    // SAFETY: the hook only calls async-signal-safe functions after fork.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() as u32 != parent {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+}
+struct PlayerState {
     show_stats: bool,
     decoder: library::DecoderSettings,
     nodes: Vec<u16>,
     player: Player,
     media_controls: mpris::MediaControls,
     mpris_seeked: bool,
-    condense_preroll: bool,
     stopped: bool,
-    learning: Learning,
-    playback: PlaybackSettings,
-    saved_playback: PlaybackSettings,
     hardware_acceleration: bool,
     software_rendering: bool,
+    requested_audio: Option<PathBuf>,
+    renderer: Arc<Mutex<video::Renderer>>,
+    picture: Option<Arc<Picture>>,
+    serial: u64,
+    media_generation: u64,
+    playback_cue: Option<PlaybackCue>,
+    preview: Preview,
+    storyboard: Option<storyboard::Storyboard>,
+    network_file: bool,
+}
+struct SubtitleState {
     selected_caption: Captions,
     requested_caption: Option<CaptionRequest>,
     subtitle_editor: Option<subtitle_editor::Editor>,
     translator: Translator,
     variants: cue_variants::Variants,
-    caption_words: study::CaptionWords,
-    frequency_report: Option<[usize; 6]>,
     track_translation: Option<subtitle_translation::TrackTranslation>,
-    requested_audio: Option<PathBuf>,
     subtitle_job: Option<subtitle_generation::Job>,
     subtitle_optimization: Option<SubtitleOptimization>,
-    renderer: Arc<Mutex<video::Renderer>>,
-    picture: Option<Arc<Picture>>,
     bitmap_captions: Option<BitmapOverlay>,
+    caption_drag: OverlayDrag,
+}
+struct StudyState {
+    condense_preroll: bool,
+    learning: Learning,
+    caption_words: study::CaptionWords,
+    frequency_report: Option<[usize; 6]>,
+}
+struct LibraryState {
+    sidebar: Sidebar,
+    library_startup: Option<LibraryStartup>,
+    path: Option<PathBuf>,
+    queued: Option<QueueItem>,
+    saved_at: Instant,
+    history_saved: bool,
+    history_forgotten: bool,
+    history_cover: bool,
+    cover_attempt: Instant,
+}
+impl PlayerState {
+    fn picture_aspect(&self) -> Option<f32> {
+        let picture = self.picture.as_ref()?;
+        let sample_aspect = self
+            .player
+            .info
+            .as_ref()
+            .and_then(|info| {
+                info.video
+                    .iter()
+                    .find(|track| Some(track.index) == info.current_video)
+            })
+            .map_or(1.0, |track| track.pixel_aspect);
+        let aspect = picture.width as f32 * sample_aspect / picture.height as f32;
+        (aspect.is_finite() && aspect > 0.0).then_some(aspect)
+    }
+}
+impl SubtitleState {
+    fn subtitle_work_pending(&self) -> bool {
+        self.track_translation.is_some()
+            || self.subtitle_job.is_some()
+            || self.optimization_in_progress()
+    }
+
+    fn optimization_in_progress(&self) -> bool {
+        self.subtitle_optimization
+            .as_ref()
+            .is_some_and(SubtitleOptimization::in_progress)
+    }
+}
+impl LibraryState {
+    fn reset_history(&mut self) {
+        self.history_saved = false;
+        self.history_forgotten = false;
+        self.history_cover = false;
+        self.cover_attempt = Instant::now();
+    }
+}
+struct App {
+    media: PlayerState,
+    subtitles: SubtitleState,
+    study: StudyState,
+    library: LibraryState,
+    playback: PlaybackSettings,
+    saved_playback: PlaybackSettings,
     clock: Clock,
     clock_drag: OverlayDrag,
-    caption_drag: OverlayDrag,
-    serial: u64,
     title: String,
     title_icon: egui::TextureHandle,
     last_input: Instant,
@@ -243,27 +330,71 @@ struct App {
     wheel_seek: Option<WheelSeek>,
     volume_open: bool,
     dialog: Option<PendingPicker>,
-    media_generation: u64,
     video_dialog: Option<dialogs::Dialog>,
     mouse: MouseSettings,
     last_video_click: Option<ClickAction>,
-    sidebar: Sidebar,
-    library_startup: Option<LibraryStartup>,
     layout: Layout,
-    playback_cue: Option<PlaybackCue>,
-    preview: Preview,
-    storyboard: Option<storyboard::Storyboard>,
-    network_file: bool,
-    path: Option<PathBuf>,
-    queued: Option<QueueItem>,
-    saved_at: Instant,
-    history_saved: bool,
-    history_forgotten: bool,
-    history_cover: bool,
-    cover_attempt: Instant,
 }
 
 impl App {
+    fn show_sidebar(&mut self, ui: &mut egui::Ui, panel: Rect, ctx: &egui::Context) {
+        let mut drop_hovered = false;
+        if self.library.sidebar.drop_tab().is_some()
+            && ui.input(|input| !input.raw.hovered_files.is_empty())
+        {
+            drop_hovered = self
+                .layout
+                .pointer(ctx)
+                .is_some_and(|point| panel.contains(point));
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        let can_edit_captions =
+            !self.subtitles.subtitle_work_pending() && !self.media.player.captions_loading();
+        if let Some(action) = self.library.sidebar.show(
+            ui,
+            panel,
+            self.library
+                .path
+                .as_deref()
+                .map(|path| (path, self.library.queued)),
+            self.playback.time,
+            drop_hovered,
+            |ui| {
+                self.study.learning.show(
+                    ui,
+                    &self.media.player,
+                    (
+                        self.subtitles.selected_caption,
+                        self.subtitles
+                            .track_translation
+                            .as_ref()
+                            .filter(|job| job.show_generated_track())
+                            .map(|job| job.display.as_slice()),
+                    ),
+                    self.playback.follow,
+                    can_edit_captions,
+                    (self.playback.translation_enabled
+                        && components::LOCAL
+                            .engine(subtitle_translation::Language::Russian)
+                            .is_some())
+                    .then_some(&self.subtitles.translator),
+                )
+            },
+        ) {
+            match action {
+                Action::Open(path, queue) => self.open(ctx, path, None, queue, false),
+                Action::AddFiles => self.picker(ctx, Picker::Playlist),
+                Action::Forget(path) if self.library.path.as_ref() == Some(&path) => {
+                    self.library.history_forgotten = true
+                }
+                Action::Forget(_) => {}
+                Action::ForgetAll => self.library.history_forgotten = true,
+                Action::Subtitle(command) => self.learning_action(ctx, command),
+                Action::Time(action) => self.time_action(ctx, action),
+            }
+        }
+    }
+
     fn new(
         cc: &eframe::CreationContext<'_>,
         path: Option<PathBuf>,
@@ -346,37 +477,64 @@ impl App {
         player.set_rate(playback.rate);
         player.set_voice_boost(playback.voice);
         let mut app = Self {
-            player,
-            media_controls: mpris::MediaControls::start(cc.egui_ctx.clone()),
-            mpris_seeked: false,
-            condense_preroll: false,
-            stopped: false,
-            learning: Learning::default(),
+            media: PlayerState {
+                player,
+                media_controls: mpris::MediaControls::start(cc.egui_ctx.clone()),
+                mpris_seeked: false,
+                stopped: false,
+                hardware_acceleration,
+                show_stats: false,
+                decoder,
+                nodes: rivplayer::engine::render_nodes(),
+                software_rendering,
+                requested_audio: None,
+                renderer,
+                picture: None,
+                serial: 0,
+                media_generation: 0,
+                playback_cue: None,
+                storyboard: None,
+                network_file: false,
+                preview: Preview::new(cc.egui_ctx.clone()),
+            },
+            subtitles: SubtitleState {
+                selected_caption: Captions::Off,
+                requested_caption: None,
+                subtitle_editor: None,
+                translator: Translator::default(),
+                variants: Default::default(),
+                track_translation: None,
+                subtitle_job: None,
+                subtitle_optimization: None,
+                bitmap_captions: None,
+                caption_drag: OverlayDrag::default(),
+            },
+            study: StudyState {
+                condense_preroll: false,
+                learning: Learning::default(),
+                caption_words: Default::default(),
+                frequency_report: None,
+            },
+            library: LibraryState {
+                sidebar,
+                library_startup: Some(LibraryStartup {
+                    mode: options.mode,
+                    path,
+                    position: position_explicit.then_some(options.position),
+                    retry_at: Instant::now() + LIBRARY_RETRY,
+                }),
+                path: None,
+                queued: None,
+                saved_at: Instant::now(),
+                history_saved: false,
+                history_forgotten: false,
+                history_cover: false,
+                cover_attempt: Instant::now(),
+            },
             playback,
             saved_playback: playback,
-            hardware_acceleration,
-            show_stats: false,
-            decoder,
-            nodes: rivplayer::engine::render_nodes(),
-            software_rendering,
-            selected_caption: Captions::Off,
-            requested_caption: None,
-            subtitle_editor: None,
-            translator: Translator::default(),
-            variants: Default::default(),
-            caption_words: Default::default(),
-            frequency_report: None,
-            track_translation: None,
-            requested_audio: None,
-            subtitle_job: None,
-            subtitle_optimization: None,
-            renderer,
-            picture: None,
-            bitmap_captions: None,
             clock: Clock::default(),
             clock_drag: OverlayDrag::default(),
-            caption_drag: OverlayDrag::default(),
-            serial: 0,
             title: "RivPlayer".into(),
             title_icon,
             last_input: Instant::now(),
@@ -387,29 +545,10 @@ impl App {
             wheel_seek: None,
             volume_open: false,
             dialog: None,
-            media_generation: 0,
             video_dialog: None,
             mouse,
             last_video_click: None,
-            sidebar,
-            library_startup: Some(LibraryStartup {
-                mode: options.mode,
-                path,
-                position: position_explicit.then_some(options.position),
-                retry_at: Instant::now() + LIBRARY_RETRY,
-            }),
             layout: Layout::new(cc.winit_window().map(Arc::as_ref)),
-            playback_cue: None,
-            storyboard: None,
-            network_file: false,
-            preview: Preview::new(cc.egui_ctx.clone()),
-            path: None,
-            queued: None,
-            saved_at: Instant::now(),
-            history_saved: false,
-            history_forgotten: false,
-            history_cover: false,
-            cover_attempt: Instant::now(),
         };
         if !waiting {
             app.restore_initial_media(&cc.egui_ctx);
@@ -418,194 +557,54 @@ impl App {
     }
 
     fn apply_decoder(&mut self) {
-        let gl = self.renderer.lock().unwrap();
-        self.player.configure_decoder(
-            self.decoder.mode,
-            self.decoder.node,
-            self.decoder.direct && gl.direct(),
+        let gl = self
+            .media
+            .renderer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.media.player.configure_decoder(
+            self.media.decoder.mode,
+            self.media.decoder.node,
+            self.media.decoder.direct && gl.direct(),
             gl.render_node(),
         );
     }
 
-    fn restore_initial_media(&mut self, ctx: &egui::Context) {
-        let Some(startup) = self.library_startup.take() else {
-            return;
-        };
-        if startup.mode != DecodeMode::Auto {
-            self.decoder.mode = startup.mode;
-        }
-        self.apply_decoder();
-        if let Some(path) = startup.path {
-            self.open(ctx, path, startup.position, None, false);
-        } else {
-            match self.sidebar.db.last_video() {
-                Ok(Some((path, position))) if readable_file(&path) => {
-                    self.open(ctx, path, Some(position), None, true);
-                }
-                Ok(_) => {}
-                Err(err) => self.sidebar.error = Some(format!("{err:#}")),
-            }
-        }
-    }
-
-    fn load_library(
-        ctx: &egui::Context,
-    ) -> Result<(Sidebar, MouseSettings, PlaybackSettings, bool)> {
-        let (db, error) = Library::open_for_startup()?;
-        let mouse = db.mouse_settings()?;
-        let playback = db.playback_settings()?;
-        let hardware_acceleration = db.hardware_acceleration()?;
-        Ok((
-            Sidebar::new(ctx.clone(), db, error)?,
-            mouse,
-            playback,
-            hardware_acceleration,
-        ))
-    }
-
-    fn poll_library(&mut self, ctx: &egui::Context) -> bool {
-        let Some(startup) = &mut self.library_startup else {
-            return true;
-        };
-        if let Some(wait) = startup.retry_at.checked_duration_since(Instant::now()) {
-            ctx.request_repaint_after(wait);
-            return false;
-        }
-        match Self::load_library(ctx) {
-            Ok((sidebar, mouse, playback, hardware_acceleration)) => {
-                self.sidebar = sidebar;
-                match self.sidebar.db.decoder() {
-                    Ok(settings) => self.decoder = settings,
-                    Err(err) => self.sidebar.error = Some(err.to_string()),
-                }
-                self.mouse = mouse;
-                self.player.restore_volume(playback.volume, playback.muted);
-                self.player.set_rate(playback.rate);
-                self.player.set_voice_boost(playback.voice);
-                self.playback = playback;
-                self.saved_playback = playback;
-                self.hardware_acceleration = hardware_acceleration;
-            }
-            Err(err) if Library::is_busy(&err) => {
-                startup.retry_at = Instant::now() + LIBRARY_RETRY;
-                ctx.request_repaint_after(LIBRARY_RETRY);
-                return false;
-            }
-            Err(err) => self.sidebar.error = Some(format!("Temporary library · {err:#}")),
-        }
-        self.restore_initial_media(ctx);
-        true
-    }
-
-    fn open(
-        &mut self,
-        ctx: &egui::Context,
-        path: PathBuf,
-        position: Option<f64>,
-        queue: Option<QueueItem>,
-        paused: bool,
-    ) {
-        if is_caption(&path) && self.player.has_source() {
-            let path = path.canonicalize().unwrap_or(path);
-            self.load_subtitle_file(path, true, None);
-            return;
-        }
-        self.finish_overlay_drag();
-        self.save_history(false);
-        let path = path.canonicalize().unwrap_or(path);
-        let position = position.unwrap_or_else(|| {
-            self.sidebar.db.resume(&path).unwrap_or_else(|err| {
-                self.sidebar.error = Some(format!("{err:#}"));
-                0.0
-            })
-        });
-        self.track_translation = None;
-        self.variants = Default::default();
-        self.storyboard = None;
-        self.preview.invalidate(&path);
-        self.network_file = storyboard::is_network_file(&path);
-        self.path = Some(path.clone());
-        self.media_generation = self.media_generation.wrapping_add(1);
-        self.learning =
-            Learning::new(self.sidebar.db.media_settings(&path).unwrap_or_else(|err| {
-                self.sidebar.error = Some(format!("{err:#}"));
-                Default::default()
-            }));
-        self.selected_caption = Captions::Off;
-        self.requested_caption = None;
-        self.subtitle_optimization = None;
-        self.subtitle_editor = None;
-        self.condense_preroll = false;
-        self.translator.clear();
-        self.requested_audio = None;
-        self.queued = queue;
-        self.stopped = false;
-        self.history_saved = false;
-        self.history_forgotten = false;
-        self.history_cover = false;
-        self.cover_attempt = Instant::now();
-        self.title = library::title(&path);
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
-            "{} — RivPlayer",
-            self.title
-        )));
-        self.picture = None;
-        self.layout.new_file();
-        self.playback_cue = None;
-        self.drag = None;
-        self.wheel_seek = None;
-        self.menu = None;
-        self.video_dialog = None;
-        self.last_video_click = None;
-        self.last_input = Instant::now();
-        let source = Arc::new(LocalFile(path));
-        if let Some(optimized) = source.optimized_sidecar() {
-            self.learning.media.subtitles = SubtitleChoice::Sidecar(Some(optimized));
-        }
-        self.player.open_with_audio(
-            source,
-            position,
-            !paused,
-            self.learning.media.video,
-            self.learning.media.audio,
-            self.learning.media.external_audio.clone(),
-        );
-        if let SubtitleChoice::Sidecar(Some(path)) = &self.learning.media.subtitles
-            && readable_file(path)
-        {
-            self.player.load_captions(path);
-        }
-    }
-
     fn save_playback_preferences(&mut self) {
-        self.playback.rate = self.player.rate();
-        self.playback.volume = self.player.volume;
-        self.playback.muted = self.player.muted;
-        self.playback.voice = self.player.voice_boost();
+        self.playback.rate = self.media.player.rate();
+        self.playback.volume = self.media.player.volume;
+        self.playback.muted = self.media.player.muted;
+        self.playback.voice = self.media.player.voice_boost();
         if self.playback != self.saved_playback {
-            match self.sidebar.db.save_playback_settings(self.playback) {
+            match self
+                .library
+                .sidebar
+                .db
+                .save_playback_settings(self.playback)
+            {
                 Ok(()) => self.saved_playback = self.playback,
                 Err(err) => {
-                    self.sidebar.error = Some(format!("Saving playback settings · {err:#}"))
+                    self.library.sidebar.error = Some(format!("Saving playback settings · {err:#}"))
                 }
             }
         }
     }
 
     fn save_media_preferences(&mut self) {
-        if let Some(path) = &self.path
+        if let Some(path) = &self.library.path
             && let Err(err) = self
+                .library
                 .sidebar
                 .db
-                .save_media_settings(path, &self.learning.media)
+                .save_media_settings(path, &self.study.learning.media)
         {
-            self.sidebar.error = Some(format!("Saving media settings · {err:#}"));
+            self.library.sidebar.error = Some(format!("Saving media settings · {err:#}"));
         }
     }
 
     fn finish_overlay_drag(&mut self) {
         let clock_changed = self.clock_drag.finish();
-        let caption_changed = self.caption_drag.finish();
+        let caption_changed = self.subtitles.caption_drag.finish();
         if clock_changed || caption_changed {
             self.save_media_preferences();
         }
@@ -617,12 +616,12 @@ impl App {
         show_on_video: bool,
         original: Option<OriginalSubtitles>,
     ) {
-        self.subtitle_optimization = None;
-        self.player.set_forward_skip(None);
-        self.track_translation = None;
-        self.variants = Default::default();
-        self.player.load_captions(&path);
-        self.requested_caption = Some(CaptionRequest {
+        self.subtitles.subtitle_optimization = None;
+        self.media.player.set_forward_skip(None);
+        self.subtitles.track_translation = None;
+        self.subtitles.variants = Default::default();
+        self.media.player.load_captions(&path);
+        self.subtitles.requested_caption = Some(CaptionRequest {
             path,
             show_on_video,
             original,
@@ -630,55 +629,64 @@ impl App {
     }
 
     fn update_captions(&mut self) {
-        if !self.player.captions_loading()
-            && let Some(request) = self.requested_caption.take()
-            && self.player.sidecar_path() == Some(request.path.as_path())
+        if !self.media.player.captions_loading()
+            && let Some(request) = self.subtitles.requested_caption.take()
+            && self.media.player.sidecar_path() == Some(request.path.as_path())
         {
-            self.learning.media.subtitles = SubtitleChoice::Sidecar(Some(request.path));
-            self.learning.media.original_subtitles = request.original;
-            self.translator.clear();
+            self.study.learning.media.subtitles = SubtitleChoice::Sidecar(Some(request.path));
+            self.study.learning.media.original_subtitles = request.original;
+            self.subtitles.translator.clear();
             self.playback.captions = request.show_on_video;
             self.save_playback_preferences();
-            self.learning.cue_loop = None;
+            self.study.learning.cue_loop = None;
             self.sync_repeat();
-            self.learning.clear_follow();
+            self.study.learning.clear_follow();
             self.save_media_preferences();
         }
         let tracks = self
+            .media
             .player
             .info
             .as_ref()
             .map_or(&[][..], |i| i.captions.as_slice());
-        let selected = match &self.learning.media.subtitles {
+        let selected = match &self.study.learning.media.subtitles {
             SubtitleChoice::Embedded(id) if tracks.iter().any(|track| track.index == *id) => {
                 Captions::Track(*id)
             }
-            SubtitleChoice::Sidecar(_) | SubtitleChoice::Auto if self.player.has_sidecar() => {
+            SubtitleChoice::Sidecar(_) | SubtitleChoice::Auto
+                if self.media.player.has_sidecar() =>
+            {
                 Captions::Sidecar
             }
             _ => tracks
                 .first()
                 .map_or(Captions::Off, |track| Captions::Track(track.index)),
         };
-        if self.selected_caption != selected {
-            self.player.set_forward_skip(None);
+        if self.subtitles.selected_caption != selected {
+            self.media.player.set_forward_skip(None);
         }
-        self.selected_caption = selected;
-        self.player.captions = if self.playback.captions {
+        self.subtitles.selected_caption = selected;
+        self.media.player.captions = if self.playback.captions {
             selected
         } else {
             Captions::Off
         };
-        if (self.playback.captions || self.sidebar.subtitles_open() || self.playback.condense)
+        if (self.playback.captions
+            || self.library.sidebar.subtitles_open()
+            || self.playback.condense)
             && matches!(selected, Captions::Track(_))
         {
-            self.player.read_transcript();
+            self.media.player.read_transcript();
         }
     }
 
     fn subtitle_track(&self) -> Option<subtitle_generation::Track> {
-        let info = self.player.info.as_ref()?;
-        let external_audio = self.player.active_external_audio_path().map(Path::to_owned);
+        let info = self.media.player.info.as_ref()?;
+        let external_audio = self
+            .media
+            .player
+            .active_external_audio_path()
+            .map(Path::to_owned);
         (info.current_audio.is_some() || external_audio.is_some()).then_some(
             subtitle_generation::Track {
                 video: info.current_video,
@@ -689,73 +697,63 @@ impl App {
     }
 
     fn generate_subtitles(&mut self, ctx: &egui::Context, model: subtitle_generation::Model) {
-        if self.subtitle_work_pending() {
+        if self.subtitles.subtitle_work_pending() {
             return;
         }
-        let Some((path, track)) = self.path.clone().zip(self.subtitle_track()) else {
+        let Some((path, track)) = self.library.path.clone().zip(self.subtitle_track()) else {
             return;
         };
-        self.subtitle_optimization = None;
-        self.player.notice = None;
+        self.subtitles.subtitle_optimization = None;
+        self.media.player.notice = None;
         match subtitle_generation::Job::start(
             path,
             track,
             model,
-            self.media_generation,
+            self.media.media_generation,
             ctx.clone(),
         ) {
-            Ok(job) => self.subtitle_job = Some(job),
-            Err(err) => self.player.notice = Some(format!("{err:#}")),
+            Ok(job) => self.subtitles.subtitle_job = Some(job),
+            Err(err) => self.media.player.notice = Some(format!("{err:#}")),
         }
-    }
-
-    fn subtitle_work_pending(&self) -> bool {
-        self.track_translation.is_some()
-            || self.subtitle_job.is_some()
-            || self.optimization_in_progress()
-    }
-
-    fn optimization_in_progress(&self) -> bool {
-        self.subtitle_optimization
-            .as_ref()
-            .is_some_and(SubtitleOptimization::in_progress)
     }
 
     fn optimize_subtitles(&mut self, ctx: &egui::Context) {
-        if self.subtitle_work_pending() || self.player.captions_loading() {
+        if self.subtitles.subtitle_work_pending() || self.media.player.captions_loading() {
             return;
         }
-        let Some(video) = self.path.clone() else {
+        let Some(video) = self.library.path.clone() else {
             return;
         };
-        let track = self.selected_caption;
-        let Some(original) =
-            self.learning
-                .media
-                .original_subtitles
-                .clone()
-                .or_else(|| match track {
-                    Captions::Track(id) => Some(OriginalSubtitles::Embedded(id)),
-                    Captions::Sidecar => self
-                        .player
-                        .sidecar_path()
-                        .map(|path| OriginalSubtitles::Sidecar(path.to_owned())),
-                    Captions::Off => None,
-                })
+        let track = self.subtitles.selected_caption;
+        let Some(original) = self
+            .study
+            .learning
+            .media
+            .original_subtitles
+            .clone()
+            .or_else(|| match track {
+                Captions::Track(id) => Some(OriginalSubtitles::Embedded(id)),
+                Captions::Sidecar => self
+                    .media
+                    .player
+                    .sidecar_path()
+                    .map(|path| OriginalSubtitles::Sidecar(path.to_owned())),
+                Captions::Off => None,
+            })
         else {
             return;
         };
-        self.player.notice = None;
-        self.subtitle_optimization = Some(
+        self.media.player.notice = None;
+        self.subtitles.subtitle_optimization = Some(
             match subtitle_optimization::Job::start(
                 video,
-                self.player.cues(track).to_vec(),
+                self.media.player.cues(track).to_vec(),
                 original,
                 ctx.clone(),
             ) {
                 Ok(job) => SubtitleOptimization::Running(job),
                 Err(err) => {
-                    self.player.notice = Some(format!("Optimizing subtitles · {err:#}"));
+                    self.media.player.notice = Some(format!("Optimizing subtitles · {err:#}"));
                     SubtitleOptimization::finished(ctx, "Could not optimize subtitles", None)
                 }
             },
@@ -764,10 +762,10 @@ impl App {
     }
 
     fn poll_subtitle_optimization(&mut self, ctx: &egui::Context) {
-        let Some(state) = self.subtitle_optimization.take() else {
+        let Some(state) = self.subtitles.subtitle_optimization.take() else {
             return;
         };
-        self.subtitle_optimization = match state {
+        self.subtitles.subtitle_optimization = match state {
             SubtitleOptimization::Running(mut job) => Some(match job.poll() {
                 None => SubtitleOptimization::Running(job),
                 Some(Ok(Some(path))) => {
@@ -784,17 +782,17 @@ impl App {
                     Some(100),
                 ),
                 Some(Err(err)) => {
-                    self.player.notice = Some(format!("Optimizing subtitles · {err:#}"));
+                    self.media.player.notice = Some(format!("Optimizing subtitles · {err:#}"));
                     SubtitleOptimization::finished(ctx, "Could not optimize subtitles", None)
                 }
             }),
-            SubtitleOptimization::Loading(path) if !self.player.captions_loading() => {
-                Some(if self.player.sidecar_path() == Some(path.as_path()) {
+            SubtitleOptimization::Loading(path) if !self.media.player.captions_loading() => Some(
+                if self.media.player.sidecar_path() == Some(path.as_path()) {
                     SubtitleOptimization::finished(ctx, "Optimizing subtitles · 100%", Some(100))
                 } else {
                     SubtitleOptimization::finished(ctx, "Could not load optimized subtitles", None)
-                })
-            }
+                },
+            ),
             SubtitleOptimization::Finished { until, .. } => {
                 let remaining = until.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
@@ -809,21 +807,23 @@ impl App {
     }
 
     fn restore_subtitles(&mut self, ctx: &egui::Context) {
-        match self.learning.media.original_subtitles.clone() {
+        match self.study.learning.media.original_subtitles.clone() {
             Some(OriginalSubtitles::Sidecar(path)) => {
                 self.load_subtitle_file(path, self.playback.captions, None);
             }
             Some(OriginalSubtitles::Embedded(id)) => {
                 if self
+                    .media
                     .player
                     .info
                     .as_ref()
                     .is_some_and(|info| info.captions.iter().any(|track| track.index == id))
                 {
-                    self.learning.media.original_subtitles = None;
+                    self.study.learning.media.original_subtitles = None;
                     self.learning_action(ctx, Learn::Track(Captions::Track(id)));
                 } else {
-                    self.player.notice = Some("The original subtitle track is unavailable.".into());
+                    self.media.player.notice =
+                        Some("The original subtitle track is unavailable.".into());
                 }
             }
             None => {}
@@ -831,7 +831,7 @@ impl App {
     }
 
     fn poll_subtitle_job(&mut self) {
-        let Some(job) = &mut self.subtitle_job else {
+        let Some(job) = &mut self.subtitles.subtitle_job else {
             return;
         };
         let result = loop {
@@ -844,27 +844,28 @@ impl App {
                 }
             }
         };
-        let job = self.subtitle_job.take().unwrap();
+        let job = self.subtitles.subtitle_job.take().unwrap();
         match result {
             Ok(Some(path))
-                if job.media_generation == self.media_generation
+                if job.media_generation == self.media.media_generation
                     && self.subtitle_track().as_ref() == Some(&job.track) =>
             {
                 self.load_subtitle_file(path, true, None);
             }
             Ok(_) => {}
-            Err(err) => self.player.notice = Some(format!("Subtitle generation · {err:#}")),
+            Err(err) => self.media.player.notice = Some(format!("Subtitle generation · {err:#}")),
         }
     }
 
     fn paint_subtitle_progress(&self, ui: &egui::Ui, rect: Rect, controls: bool) -> bool {
-        let (label, percent) = if let Some(optimization) = &self.subtitle_optimization {
+        let (label, percent) = if let Some(optimization) = &self.subtitles.subtitle_optimization {
             optimization.overlay()
         } else {
             let Some(job) = self
+                .subtitles
                 .subtitle_job
                 .as_ref()
-                .filter(|job| job.media_generation == self.media_generation)
+                .filter(|job| job.media_generation == self.media.media_generation)
             else {
                 return false;
             };
@@ -911,34 +912,39 @@ impl App {
     }
 
     fn update_external_audio(&mut self) {
-        let Some(path) = self.requested_audio.as_deref() else {
+        let Some(path) = self.media.requested_audio.as_deref() else {
             return;
         };
-        if self.player.active_external_audio_path() == Some(path) {
-            self.learning.media.external_audio = self.requested_audio.take();
+        if self.media.player.active_external_audio_path() == Some(path) {
+            self.study.learning.media.external_audio = self.media.requested_audio.take();
             self.save_media_preferences();
-        } else if self.player.external_audio_path() != Some(path) || self.player.error.is_some() {
-            self.requested_audio = None;
+        } else if self.media.player.external_audio_path() != Some(path)
+            || self.media.player.error.is_some()
+        {
+            self.media.requested_audio = None;
         }
     }
 
     fn sync_repeat(&mut self) {
-        let repeat = self
-            .learning
-            .cue_loop
-            .or_else(|| self.learning.ab.then(|| self.learning.range()).flatten());
-        self.player.set_repeat(repeat);
+        let repeat = self.study.learning.cue_loop.or_else(|| {
+            self.study
+                .learning
+                .ab
+                .then(|| self.study.learning.range())
+                .flatten()
+        });
+        self.media.player.set_repeat(repeat);
     }
 
     fn toggle_transcript(&mut self, ctx: &egui::Context) {
-        if self.sidebar.subtitles_open() {
-            self.sidebar.toggle_open();
+        if self.library.sidebar.subtitles_open() {
+            self.library.sidebar.toggle_open();
         } else {
             if self.fullscreen {
                 self.fullscreen(ctx, false);
             }
-            self.sidebar.open_subtitles();
-            self.learning.clear_follow();
+            self.library.sidebar.open_subtitles();
+            self.study.learning.clear_follow();
             self.update_captions();
         }
         ctx.request_repaint();
@@ -949,38 +955,39 @@ impl App {
     }
 
     fn seek(&mut self, time: f64, manual: bool) {
-        self.condense_preroll = false;
+        self.study.condense_preroll = false;
         self.wheel_seek = None;
-        self.preview.cancel();
+        self.media.preview.cancel();
         if self
+            .media
             .player
             .repeat()
             .is_some_and(|range| time < range.start || time >= range.end)
         {
-            self.learning.ab = false;
-            self.learning.cue_loop = None;
+            self.study.learning.ab = false;
+            self.study.learning.cue_loop = None;
             self.sync_repeat();
         }
         if manual {
-            self.player.seek_manual(time);
+            self.media.player.seek_manual(time);
         } else {
-            self.player.seek(time);
+            self.media.player.seek(time);
         }
-        self.learning.clear_follow();
-        self.mpris_seeked = true;
+        self.study.learning.clear_follow();
+        self.media.mpris_seeked = true;
         self.save_history(false);
     }
 
     fn learning_action(&mut self, ctx: &egui::Context, command: Learn) {
-        if !self.player.has_source() {
+        if !self.media.player.has_source() {
             return;
         }
-        let position = self.player.position();
+        let position = self.media.player.position();
         let position = match command {
-            Learn::CueStart if self.learning.media.a.is_some() => position,
-            Learn::CueEnd if self.learning.media.b.is_some() => position,
+            Learn::CueStart if self.study.learning.media.a.is_some() => position,
+            Learn::CueEnd if self.study.learning.media.b.is_some() => position,
             Learn::CueStart | Learn::CueEnd => {
-                let cues = self.player.cues(self.selected_caption);
+                let cues = self.media.player.cues(self.subtitles.selected_caption);
                 let Some(cue) = active_cue(cues, position).and_then(|i| cues.get(i)) else {
                     return;
                 };
@@ -994,32 +1001,41 @@ impl App {
         };
         match command {
             Learn::Translate(index, target) => {
-                let cues = self.player.cues(self.selected_caption);
-                if self.player.has_text_cues(self.selected_caption)
+                let cues = self.media.player.cues(self.subtitles.selected_caption);
+                if self
+                    .media
+                    .player
+                    .has_text_cues(self.subtitles.selected_caption)
                     && let Some(cue) = cues.get(index)
-                    && let Some(video) = &self.path
+                    && let Some(video) = &self.library.path
                 {
-                    self.translator.request(
+                    self.subtitles.translator.request(
                         ctx,
                         video,
-                        &self.sidebar.db,
+                        &self.library.sidebar.db,
                         cue.text.clone(),
                         TranslationSurface::Sidebar,
                         target,
                     );
                 }
             }
-            Learn::DismissTranslation => self.translator.clear(),
+            Learn::DismissTranslation => self.subtitles.translator.clear(),
             Learn::Edit(index) => {
-                if !self.subtitle_work_pending()
-                    && !self.player.captions_loading()
-                    && self.player.has_text_cues(self.selected_caption)
-                    && let Some(editor) =
-                        subtitle_editor::Editor::new(&self.player, self.selected_caption, index)
+                if !self.subtitles.subtitle_work_pending()
+                    && !self.media.player.captions_loading()
+                    && self
+                        .media
+                        .player
+                        .has_text_cues(self.subtitles.selected_caption)
+                    && let Some(editor) = subtitle_editor::Editor::new(
+                        &self.media.player,
+                        self.subtitles.selected_caption,
+                        index,
+                    )
                 {
-                    self.subtitle_editor = Some(editor);
-                    if self.player.is_playing() {
-                        self.player.play_pause();
+                    self.subtitles.subtitle_editor = Some(editor);
+                    if self.media.player.is_playing() {
+                        self.media.player.play_pause();
                     }
                 }
             }
@@ -1027,55 +1043,56 @@ impl App {
                 self.playback.captions = !self.playback.captions;
             }
             Learn::Track(track) => {
-                self.translator.clear();
-                if self.selected_caption != track {
-                    self.track_translation = None;
-                    self.variants = Default::default();
-                    self.learning.media.original_subtitles = None;
+                self.subtitles.translator.clear();
+                if self.subtitles.selected_caption != track {
+                    self.subtitles.track_translation = None;
+                    self.subtitles.variants = Default::default();
+                    self.study.learning.media.original_subtitles = None;
                     if self
+                        .subtitles
                         .subtitle_optimization
                         .take()
                         .is_some_and(|state| state.in_progress())
                     {
-                        self.requested_caption = None;
+                        self.subtitles.requested_caption = None;
                     }
                 }
-                self.learning.media.subtitles = match track {
+                self.study.learning.media.subtitles = match track {
                     Captions::Track(id) => SubtitleChoice::Embedded(id),
-                    Captions::Sidecar => {
-                        SubtitleChoice::Sidecar(self.player.sidecar_path().map(Path::to_owned))
-                    }
+                    Captions::Sidecar => SubtitleChoice::Sidecar(
+                        self.media.player.sidecar_path().map(Path::to_owned),
+                    ),
                     Captions::Off => SubtitleChoice::Auto,
                 };
-                self.learning.cue_loop = None;
-                self.learning.clear_follow();
+                self.study.learning.cue_loop = None;
+                self.study.learning.clear_follow();
                 self.sync_repeat();
                 self.save_media_preferences();
             }
             Learn::CueStart | Learn::CueEnd => {
                 let start = matches!(command, Learn::CueStart);
-                if self.learning.toggle_cue_mark(start, position) {
+                if self.study.learning.toggle_cue_mark(start, position) {
                     self.sync_repeat();
-                    if let Some(range) = self.learning.range() {
+                    if let Some(range) = self.study.learning.range() {
                         self.seek_to(range.start);
-                        if !self.player.is_playing() {
+                        if !self.media.player.is_playing() {
                             self.toggle_playback();
                         }
                     }
                     self.save_media_preferences();
                 } else {
-                    self.player.notice = Some("Choose A before B".into());
+                    self.media.player.notice = Some("Choose A before B".into());
                 }
             }
             Learn::PlayPause => {
-                if !self.learning.ab
-                    && let Some(range) = self.learning.range()
+                if !self.study.learning.ab
+                    && let Some(range) = self.study.learning.range()
                 {
-                    self.learning.ab = true;
-                    self.learning.cue_loop = None;
+                    self.study.learning.ab = true;
+                    self.study.learning.cue_loop = None;
                     self.sync_repeat();
                     self.seek_to(range.start);
-                    if !self.player.is_playing() {
+                    if !self.media.player.is_playing() {
                         self.toggle_playback();
                     }
                 } else {
@@ -1083,50 +1100,51 @@ impl App {
                 }
             }
             Learn::Start => {
-                self.learning.media.a = Some(position);
-                if self.learning.range().is_none() {
-                    self.learning.media.b = None;
-                    self.learning.ab = false;
+                self.study.learning.media.a = Some(position);
+                if self.study.learning.range().is_none() {
+                    self.study.learning.media.b = None;
+                    self.study.learning.ab = false;
                 }
-                self.learning.cue_loop = None;
+                self.study.learning.cue_loop = None;
                 self.sync_repeat();
                 self.save_media_preferences();
             }
             Learn::End => {
                 if let Some(range) = self
+                    .study
                     .learning
                     .media
                     .a
                     .and_then(|start| Repeat::new(start, position))
                 {
-                    self.learning.media.b = Some(position);
-                    self.learning.ab = true;
-                    self.learning.cue_loop = None;
+                    self.study.learning.media.b = Some(position);
+                    self.study.learning.ab = true;
+                    self.study.learning.cue_loop = None;
                     self.sync_repeat();
                     self.seek_to(range.start);
                     self.save_media_preferences();
                 }
             }
             Learn::Toggle => {
-                if let Some(range) = self.learning.range() {
-                    self.learning.ab = !self.learning.ab;
-                    self.learning.cue_loop = None;
+                if let Some(range) = self.study.learning.range() {
+                    self.study.learning.ab = !self.study.learning.ab;
+                    self.study.learning.cue_loop = None;
                     self.sync_repeat();
-                    if self.learning.ab && (position < range.start || position >= range.end) {
+                    if self.study.learning.ab && (position < range.start || position >= range.end) {
                         self.seek_to(range.start);
                     }
                 }
             }
             Learn::Reset => {
-                self.learning.media.a = None;
-                self.learning.media.b = None;
-                self.learning.ab = false;
-                self.learning.cue_loop = None;
+                self.study.learning.media.a = None;
+                self.study.learning.media.b = None;
+                self.study.learning.ab = false;
+                self.study.learning.cue_loop = None;
                 self.sync_repeat();
                 self.save_media_preferences();
             }
-            Learn::CueLoop if self.learning.cue_loop.is_some() => {
-                self.learning.cue_loop = None;
+            Learn::CueLoop if self.study.learning.cue_loop.is_some() => {
+                self.study.learning.cue_loop = None;
                 self.sync_repeat();
             }
             Learn::Go(_)
@@ -1135,7 +1153,7 @@ impl App {
             | Learn::Replay
             | Learn::CueLoop
             | Learn::RepeatLine(_) => {
-                let cues = self.player.cues(self.selected_caption);
+                let cues = self.media.player.cues(self.subtitles.selected_caption);
                 let before = cues.partition_point(|cue| cue.start <= position + 0.012);
                 let current = active_cue(cues, position + 0.012);
                 let index = match command {
@@ -1151,24 +1169,25 @@ impl App {
                 };
                 let time = cue.start.max(0.0);
                 let end = self
+                    .media
                     .player
                     .duration()
                     .map_or(cue.end, |duration| cue.end.min(duration));
                 let range = Repeat::new(time, end);
                 let start_loop = matches!(command, Learn::CueLoop | Learn::RepeatLine(_));
-                let loop_line = start_loop || self.learning.cue_loop.is_some();
+                let loop_line = start_loop || self.study.learning.cue_loop.is_some();
                 if loop_line {
-                    self.learning.ab = false;
-                    self.learning.cue_loop = range;
+                    self.study.learning.ab = false;
+                    self.study.learning.cue_loop = range;
                     self.sync_repeat();
                 }
-                self.learning.select_row(index);
+                self.study.learning.select_row(index);
                 if start_loop || matches!(command, Learn::Replay) {
                     if !loop_line {
-                        self.learning.ab = false;
+                        self.study.learning.ab = false;
                         self.sync_repeat();
                     }
-                    self.player.play_from(time);
+                    self.media.player.play_from(time);
                     self.save_history(false);
                 } else {
                     self.seek_to(time);
@@ -1180,129 +1199,6 @@ impl App {
         ctx.request_repaint();
     }
 
-    fn save_history(&mut self, include_cover: bool) {
-        if self.history_forgotten || self.player.error.is_some() || self.player.info.is_none() {
-            return;
-        }
-        let Some(path) = &self.path else { return };
-        if !self.history_saved
-            && self.picture.is_none()
-            && self
-                .player
-                .info
-                .as_ref()
-                .is_some_and(|info| info.current_video.is_some())
-        {
-            return;
-        }
-        let cover = if include_cover && !self.history_cover {
-            self.cover_attempt = Instant::now();
-            self.picture
-                .as_ref()
-                .and_then(|picture| preview::thumbnail(picture))
-                .filter(preview::has_detail)
-                .map(|image| preview::encode(&image))
-                .or_else(|| self.storyboard.as_mut()?.cover())
-        } else {
-            None
-        };
-        self.history_cover |= cover.is_some();
-        self.sidebar.save(
-            path,
-            self.wheel_seek
-                .as_ref()
-                .map_or_else(|| self.player.position(), |seek| seek.target),
-            self.player.duration(),
-            self.wheel_seek.is_none() && self.player.ended(),
-            cover.as_deref(),
-        );
-        self.history_saved = true;
-        self.saved_at = Instant::now();
-    }
-
-    fn load_files(
-        &mut self,
-        ctx: &egui::Context,
-        mut files: Vec<PathBuf>,
-        destination: Option<Tab>,
-    ) {
-        files.retain(|path| path.is_file());
-        let Some(first) = files.first().cloned() else {
-            return;
-        };
-        if destination.is_none() && files.len() == 1 {
-            self.open(ctx, first, None, None, false);
-            return;
-        }
-        files.retain(|path| !is_caption(path));
-        if files.is_empty() {
-            return;
-        }
-        for path in &mut files {
-            if let Ok(canonical) = path.canonicalize() {
-                *path = canonical;
-            }
-        }
-        if destination == Some(Tab::Favorites) {
-            self.sidebar.add_favorites(&files);
-            return;
-        }
-        match self.sidebar.enqueue(&files) {
-            Ok(queue) => {
-                if destination.is_none() {
-                    self.open(ctx, files.remove(0), None, queue, false);
-                }
-            }
-            Err(err) => self.sidebar.error = Some(format!("{err:#}")),
-        }
-    }
-
-    fn picker(&mut self, ctx: &egui::Context, kind: Picker) {
-        if self.dialog.is_some() {
-            return;
-        }
-        let (tx, rx) = mpsc::channel();
-        let ctx = ctx.clone();
-        self.dialog = Some(PendingPicker {
-            kind,
-            result: rx,
-            media_generation: matches!(kind, Picker::Audio | Picker::Captions)
-                .then_some(self.media_generation),
-        });
-        std::thread::spawn(move || {
-            let dialog = rfd::FileDialog::new();
-            let files = match kind {
-                Picker::Captions => dialog
-                    .set_title("Open subtitles")
-                    .add_filter("Subtitles", &["srt", "vtt", "ass", "ssa", "sup", "idx"])
-                    .pick_file()
-                    .into_iter()
-                    .collect(),
-                Picker::Audio => dialog
-                    .set_title("Open external audio")
-                    .add_filter(
-                        "Audio",
-                        &[
-                            "ac3", "eac3", "flac", "m4a", "mka", "mp3", "oga", "ogg", "opus",
-                            "mp4", "mkv", "mov", "webm",
-                        ],
-                    )
-                    .add_filter("All files", &["*"])
-                    .pick_file()
-                    .into_iter()
-                    .collect(),
-                Picker::Media | Picker::Playlist => dialog
-                    .set_title("Open media")
-                    .add_filter("Video and audio", MEDIA_EXTENSIONS)
-                    .add_filter("All files", &["*"])
-                    .pick_files()
-                    .unwrap_or_default(),
-            };
-            let _ = tx.send(files);
-            ctx.request_repaint();
-        });
-    }
-
     fn fullscreen(&mut self, ctx: &egui::Context, active: bool) {
         self.fullscreen = active;
         self.last_input = Instant::now();
@@ -1310,42 +1206,42 @@ impl App {
     }
 
     fn toggle_playback(&mut self) {
-        self.player.play_pause();
-        if self.player.is_playing() {
-            self.learning.clear_follow();
-            self.stopped = false;
+        self.media.player.play_pause();
+        if self.media.player.is_playing() {
+            self.study.learning.clear_follow();
+            self.media.stopped = false;
             self.clock.elapsed = None;
         }
-        self.playback_cue = Some(PlaybackCue::new(self.player.is_playing()));
-        if !self.player.is_playing() {
+        self.media.playback_cue = Some(PlaybackCue::new(self.media.player.is_playing()));
+        if !self.media.player.is_playing() {
             self.save_history(true);
         }
     }
 
     fn playlist_step(&mut self, ctx: &egui::Context, forward: bool, paused: bool) {
-        let Some(queue) = self.queued else {
+        let Some(queue) = self.library.queued else {
             return;
         };
-        let stopped = self.stopped || self.player.ended();
-        match self.sidebar.adjacent(queue, forward) {
+        let stopped = self.media.stopped || self.media.player.ended();
+        match self.library.sidebar.adjacent(queue, forward) {
             Ok(Some((path, item))) => {
                 self.open(ctx, path, None, Some(item), paused);
-                self.stopped = stopped && paused;
+                self.media.stopped = stopped && paused;
             }
             Ok(None) => {}
-            Err(err) => self.sidebar.error = Some(format!("{err:#}")),
+            Err(err) => self.library.sidebar.error = Some(format!("{err:#}")),
         }
     }
 
     fn handle_media_controls(&mut self, ctx: &egui::Context) {
         use mpris::Command;
         for _ in 0..32 {
-            let Ok(command) = self.media_controls.commands.try_recv() else {
+            let Ok(command) = self.media.media_controls.commands.try_recv() else {
                 break;
             };
-            let playing = self.player.is_playing();
-            let loaded = self.player.has_source();
-            let playable = loaded && self.player.error.is_none();
+            let playing = self.media.player.is_playing();
+            let loaded = self.media.player.has_source();
+            let playable = loaded && self.media.player.error.is_none();
             match command {
                 Command::Raise => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -1357,16 +1253,16 @@ impl App {
                 Command::Pause if playing => self.toggle_playback(),
                 Command::Play if loaded && !playing => self.toggle_playback(),
                 Command::PlayPause if loaded => self.toggle_playback(),
-                Command::Stop if loaded && !self.stopped => {
+                Command::Stop if loaded && !self.media.stopped => {
                     if playing {
                         self.toggle_playback();
                     }
-                    self.stopped = true;
+                    self.media.stopped = true;
                     self.seek_to(0.0);
                 }
-                Command::Seek(offset) if playable && self.player.info.is_some() => {
-                    let target = (self.player.position() + offset).max(0.0);
-                    if self.player.duration().is_some_and(|end| target > end) {
+                Command::Seek(offset) if playable && self.media.player.info.is_some() => {
+                    let target = (self.media.player.position() + offset).max(0.0);
+                    if self.media.player.duration().is_some_and(|end| target > end) {
                         self.playlist_step(ctx, true, !playing);
                     } else {
                         self.seek_to(target);
@@ -1374,10 +1270,10 @@ impl App {
                 }
                 Command::SetPosition(id, time)
                     if playable
-                        && self.player.info.is_some()
-                        && id.as_str() == mpris::track_id(self.media_generation).as_str()
+                        && self.media.player.info.is_some()
+                        && id.as_str() == mpris::track_id(self.media.media_generation).as_str()
                         && time >= 0.0
-                        && self.player.duration().is_none_or(|end| time <= end) =>
+                        && self.media.player.duration().is_none_or(|end| time <= end) =>
                 {
                     self.seek_to(time);
                 }
@@ -1385,59 +1281,61 @@ impl App {
                     self.open(ctx, path, None, None, false);
                 }
                 Command::Rate(rate, reply) => {
-                    if self.player.rate() != rate {
-                        self.player.set_rate(rate);
+                    if self.media.player.rate() != rate {
+                        self.media.player.set_rate(rate);
                     }
                     self.publish_media_controls();
                     let _ = reply.try_send(());
                 }
                 Command::Volume(volume, reply) => {
-                    self.player.set_volume(volume as f32);
+                    self.media.player.set_volume(volume as f32);
                     self.publish_media_controls();
                     let _ = reply.try_send(());
                 }
                 _ => {}
             }
         }
-        if !self.media_controls.commands.is_empty() {
+        if !self.media.media_controls.commands.is_empty() {
             ctx.request_repaint();
         }
     }
 
     fn publish_media_controls(&mut self) {
         let (next, previous) = self
+            .library
             .sidebar
-            .queue_availability(self.queued)
+            .queue_availability(self.library.queued)
             .unwrap_or_default();
-        let can_play = self.player.has_source() && self.player.error.is_none();
-        let status = if !can_play || self.player.ended() || self.stopped {
+        let can_play = self.media.player.has_source() && self.media.player.error.is_none();
+        let status = if !can_play || self.media.player.ended() || self.media.stopped {
             mpris::Status::Stopped
-        } else if self.player.is_playing() {
+        } else if self.media.player.is_playing() {
             mpris::Status::Playing
         } else {
             mpris::Status::Paused
         };
-        self.media_controls.update(
-            self.path
+        self.media.media_controls.update(
+            self.library
+                .path
                 .as_deref()
-                .map(|path| (self.media_generation, path, self.title.as_str())),
-            self.player.duration(),
+                .map(|path| (self.media.media_generation, path, self.title.as_str())),
+            self.media.player.duration(),
             mpris::Playback {
                 status,
-                position: self.player.position(),
-                advancing: status == mpris::Status::Playing && !self.player.is_loading(),
-                rate: self.player.rate(),
-                volume: if self.player.muted {
+                position: self.media.player.position(),
+                advancing: status == mpris::Status::Playing && !self.media.player.is_loading(),
+                rate: self.media.player.rate(),
+                volume: if self.media.player.muted {
                     0.0
                 } else {
-                    f64::from(self.player.volume)
+                    f64::from(self.media.player.volume)
                 },
                 next,
                 previous,
-                can_seek: can_play && self.player.info.is_some(),
+                can_seek: can_play && self.media.player.info.is_some(),
                 can_play,
             },
-            std::mem::take(&mut self.mpris_seeked),
+            std::mem::take(&mut self.media.mpris_seeked),
         );
     }
 
@@ -1469,7 +1367,7 @@ impl App {
                 self.video_dialog = Some(dialogs::Dialog::Settings(Default::default()));
                 ui.close();
             }
-            if self.player.has_source() && ui.button("File Information").clicked() {
+            if self.media.player.has_source() && ui.button("File Information").clicked() {
                 self.menu = None;
                 self.video_dialog = Some(dialogs::Dialog::FileInformation);
                 ui.close();
@@ -1497,19 +1395,24 @@ impl App {
     }
 
     fn show_subtitle_editor(&mut self, ctx: &egui::Context) {
-        let Some((editor, video)) = self.subtitle_editor.as_mut().zip(self.path.as_deref()) else {
+        let Some((editor, video)) = self
+            .subtitles
+            .subtitle_editor
+            .as_mut()
+            .zip(self.library.path.as_deref())
+        else {
             return;
         };
-        match editor.show(ctx, video, &self.player) {
+        match editor.show(ctx, video, &self.media.player) {
             Some(subtitle_editor::Outcome::Saved(path)) => {
-                self.subtitle_editor = None;
+                self.subtitles.subtitle_editor = None;
                 self.load_subtitle_file(
                     path,
                     self.playback.captions,
-                    self.learning.media.original_subtitles.clone(),
+                    self.study.learning.media.original_subtitles.clone(),
                 );
             }
-            Some(subtitle_editor::Outcome::Close) => self.subtitle_editor = None,
+            Some(subtitle_editor::Outcome::Close) => self.subtitles.subtitle_editor = None,
             None => {}
         }
     }
@@ -1522,46 +1425,46 @@ impl App {
         let network_previews = self.playback.network_previews;
         let clock_size = self.playback.time.clock_size;
         let translation_enabled = self.playback.translation_enabled;
-        let mut hardware_acceleration = self.hardware_acceleration;
-        let prior_decoder = self.decoder;
+        let mut hardware_acceleration = self.media.hardware_acceleration;
+        let prior_decoder = self.media.decoder;
         if dialogs::show(
             dialog,
             ctx,
             video,
-            self.path.as_deref(),
-            &self.player,
-            self.picture.as_deref(),
+            self.library.path.as_deref(),
+            &self.media.player,
+            self.media.picture.as_deref(),
             dialogs::Inputs {
                 mouse: &mut self.mouse,
                 clock_size: &mut self.playback.time.clock_size,
                 translation_enabled: &mut self.playback.translation_enabled,
                 network_previews: &mut self.playback.network_previews,
-                decoder: &mut self.decoder,
-                nodes: &self.nodes,
+                decoder: &mut self.media.decoder,
+                nodes: &self.media.nodes,
                 hardware_acceleration: &mut hardware_acceleration,
-                software_rendering: self.software_rendering,
+                software_rendering: self.media.software_rendering,
                 clock: &mut self.clock,
             },
         ) {
             self.video_dialog = None;
         }
-        if prior_decoder != self.decoder {
-            if let Err(err) = self.sidebar.db.save_decoder(self.decoder) {
-                self.sidebar.error = Some(err.to_string());
+        if prior_decoder != self.media.decoder {
+            if let Err(err) = self.library.sidebar.db.save_decoder(self.media.decoder) {
+                self.library.sidebar.error = Some(err.to_string());
             }
             self.apply_decoder();
         }
         if self.mouse != prior
-            && let Err(err) = self.sidebar.db.save_mouse_settings(self.mouse)
+            && let Err(err) = self.library.sidebar.db.save_mouse_settings(self.mouse)
         {
-            self.sidebar.error = Some(format!("Saving mouse settings · {err:#}"));
+            self.library.sidebar.error = Some(format!("Saving mouse settings · {err:#}"));
         }
         if translation_enabled && !self.playback.translation_enabled {
-            self.translator.clear();
-            self.translator.stop();
+            self.subtitles.translator.clear();
+            self.subtitles.translator.stop();
         }
-        if network_previews != self.playback.network_previews && self.network_file {
-            self.storyboard = None;
+        if network_previews != self.playback.network_previews && self.media.network_file {
+            self.media.storyboard = None;
         }
         if network_previews != self.playback.network_previews
             || self.playback.time.clock_size != clock_size
@@ -1569,34 +1472,19 @@ impl App {
         {
             self.save_playback_preferences();
         }
-        if self.hardware_acceleration != hardware_acceleration {
+        if self.media.hardware_acceleration != hardware_acceleration {
             match self
+                .library
                 .sidebar
                 .db
                 .save_hardware_acceleration(hardware_acceleration)
             {
-                Ok(()) => self.hardware_acceleration = hardware_acceleration,
+                Ok(()) => self.media.hardware_acceleration = hardware_acceleration,
                 Err(err) => {
-                    self.sidebar.error = Some(format!("Saving graphics settings · {err:#}"))
+                    self.library.sidebar.error = Some(format!("Saving graphics settings · {err:#}"))
                 }
             }
         }
-    }
-
-    fn picture_aspect(&self) -> Option<f32> {
-        let picture = self.picture.as_ref()?;
-        let sample_aspect = self
-            .player
-            .info
-            .as_ref()
-            .and_then(|info| {
-                info.video
-                    .iter()
-                    .find(|track| Some(track.index) == info.current_video)
-            })
-            .map_or(1.0, |track| track.pixel_aspect);
-        let aspect = picture.width as f32 * sample_aspect / picture.height as f32;
-        (aspect.is_finite() && aspect > 0.0).then_some(aspect)
     }
 }
 
@@ -1657,18 +1545,18 @@ impl eframe::App for App {
                     let kind = dialog.kind;
                     let stale = dialog
                         .media_generation
-                        .is_some_and(|generation| generation != self.media_generation);
+                        .is_some_and(|generation| generation != self.media.media_generation);
                     self.dialog = None;
                     if stale {
                         if !files.is_empty() {
-                            self.player.notice =
+                            self.media.player.notice =
                                 Some("The video changed before a file was selected".into());
                         }
                     } else if matches!(kind, Picker::Audio) {
                         if let Some(path) = files.into_iter().next() {
                             let path = path.canonicalize().unwrap_or(path);
-                            self.requested_audio = Some(path.clone());
-                            self.player.select_external_audio(Some(path));
+                            self.media.requested_audio = Some(path.clone());
+                            self.media.player.select_external_audio(Some(path));
                         }
                     } else {
                         self.load_files(
@@ -1690,8 +1578,8 @@ impl eframe::App for App {
                 .collect::<Vec<_>>()
         });
         if !dropped.is_empty() {
-            let (_, panel) = Layout::regions(ctx.content_rect(), self.sidebar.open);
-            let destination = self.sidebar.drop_tab().filter(|_| {
+            let (_, panel) = Layout::regions(ctx.content_rect(), self.library.sidebar.open);
+            let destination = self.library.sidebar.drop_tab().filter(|_| {
                 panel
                     .zip(self.layout.pointer(ctx))
                     .is_some_and(|(panel, point)| panel.contains(point))
@@ -1703,7 +1591,7 @@ impl eframe::App for App {
             };
             self.load_files(ctx, files, destination);
         }
-        let was_playing = self.player.is_playing();
+        let was_playing = self.media.player.is_playing();
         self.handle_media_controls(ctx);
         self.keyboard(ctx);
         if let Some(seek) = &self.wheel_seek {
@@ -1714,62 +1602,76 @@ impl eframe::App for App {
             }
         }
         if self.drag.is_some() || self.wheel_seek.is_some() {
-            self.player.set_forward_skip(None);
+            self.media.player.set_forward_skip(None);
         }
-        if std::mem::take(&mut self.renderer.lock().unwrap().retry_upload) {
-            self.picture = None;
-            self.player
-                .configure_decoder(self.decoder.mode, self.decoder.node, false, None);
+        if std::mem::take(
+            &mut self
+                .media
+                .renderer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retry_upload,
+        ) {
+            self.media.picture = None;
+            self.media.player.configure_decoder(
+                self.media.decoder.mode,
+                self.media.decoder.node,
+                false,
+                None,
+            );
         }
-        if let Some(picture) = self.player.tick() {
-            self.picture = Some(Arc::new(picture.picture));
-            self.serial = self.serial.wrapping_add(1);
+        if let Some(picture) = self.media.player.tick() {
+            self.media.picture = Some(Arc::new(picture.picture));
+            self.media.serial = self.media.serial.wrapping_add(1);
         }
-        if let (Some(file), Some(info)) = (&self.path, &self.player.info)
+        if let (Some(file), Some(info)) = (&self.library.path, &self.media.player.info)
             && let (Some(track), Some(duration)) = (info.current_video, info.duration)
             && self
+                .media
                 .storyboard
                 .as_ref()
                 .is_none_or(|board| board.track() != track)
         {
-            self.storyboard = Some(storyboard::Storyboard::start(
+            self.media.storyboard = Some(storyboard::Storyboard::start(
                 file.clone(),
                 track,
                 info.start,
                 duration,
-                !self.network_file || self.playback.network_previews,
+                !self.media.network_file || self.playback.network_previews,
                 ctx.clone(),
             ));
         }
-        if self.player.take_forward_seeked() {
-            self.condense_preroll = self.player.is_loading();
-            self.preview.cancel();
-            self.learning.clear_follow();
-            self.mpris_seeked = true;
-        } else if !self.player.is_loading() {
-            self.condense_preroll = false;
+        if self.media.player.take_forward_seeked() {
+            self.study.condense_preroll = self.media.player.is_loading();
+            self.media.preview.cancel();
+            self.study.learning.clear_follow();
+            self.media.mpris_seeked = true;
+        } else if !self.media.player.is_loading() {
+            self.study.condense_preroll = false;
         }
         self.update_external_audio();
         self.poll_subtitle_job();
-        self.translator.poll(ctx);
-        if let Err(error) = self.variants.poll(ctx) {
-            self.player.notice = Some(format!("Subtitle variant · {error:#}"));
+        self.subtitles.translator.poll(ctx);
+        if let Err(error) = self.subtitles.variants.poll(ctx) {
+            self.media.player.notice = Some(format!("Subtitle variant · {error:#}"));
         }
-        if self.learning.media.study {
+        if self.study.learning.media.study {
             study::warm_dictionary();
         }
-        if let (Some(job), Some(video)) = (&mut self.track_translation, &self.path) {
-            match job.poll(ctx, video, &self.sidebar.db) {
+        if let (Some(job), Some(video)) =
+            (&mut self.subtitles.track_translation, &self.library.path)
+        {
+            match job.poll(ctx, video, &self.library.sidebar.db) {
                 Ok(Some(path)) if job.show_generated_track() => {
                     let original = job.original.clone();
-                    self.variants.track_finished(job.engine);
-                    let variants = std::mem::take(&mut self.variants);
+                    self.subtitles.variants.track_finished(job.engine);
+                    let variants = std::mem::take(&mut self.subtitles.variants);
                     self.load_subtitle_file(path, true, Some(original));
-                    self.variants = variants;
+                    self.subtitles.variants = variants;
                 }
-                Ok(Some(_)) => self.track_translation = None,
+                Ok(Some(_)) => self.subtitles.track_translation = None,
                 Err(error) => {
-                    self.player.notice = Some(format!("Track translation · {error:#}"));
+                    self.media.player.notice = Some(format!("Track translation · {error:#}"));
                     job.pause();
                 }
                 Ok(None) => {}
@@ -1777,47 +1679,48 @@ impl eframe::App for App {
         }
         if self.clock.tick(
             ctx,
-            self.playback.time.show_clock && self.player.has_source(),
+            self.playback.time.show_clock && self.media.player.has_source(),
         ) {
-            if self.player.is_playing() {
+            if self.media.player.is_playing() {
                 self.toggle_playback();
             }
-        } else if self.player.is_playing() {
+        } else if self.media.player.is_playing() {
             self.clock.elapsed = None;
         }
         self.update_captions();
         self.poll_subtitle_optimization(ctx);
         self.condense_playback(ctx);
         self.save_playback_preferences();
-        if !self.history_saved
-            || (self.picture.is_some()
-                && !self.history_cover
-                && self.cover_attempt.elapsed() >= Duration::from_millis(600))
-            || (was_playing && !self.player.is_playing())
-            || (self.player.is_playing() && self.saved_at.elapsed() >= Duration::from_secs(5))
+        if !self.library.history_saved
+            || (self.media.picture.is_some()
+                && !self.library.history_cover
+                && self.library.cover_attempt.elapsed() >= Duration::from_millis(600))
+            || (was_playing && !self.media.player.is_playing())
+            || (self.media.player.is_playing()
+                && self.library.saved_at.elapsed() >= Duration::from_secs(5))
         {
             self.save_history(true);
         }
         if was_playing
-            && self.player.ended()
+            && self.media.player.ended()
             && self.wheel_seek.is_none()
             && self.clock.elapsed.is_none()
         {
             if self.playback.loop_video {
-                self.player.play_from(0.0);
-                self.learning.clear_follow();
+                self.media.player.play_from(0.0);
+                self.study.learning.clear_follow();
             } else {
                 self.playlist_step(ctx, true, false);
             }
         }
         self.publish_media_controls();
-        if let Some(delay) = self.player.repaint_after() {
+        if let Some(delay) = self.media.player.repaint_after() {
             ctx.request_repaint_after(delay);
         }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        if self.library_startup.is_some() {
+        if self.library.library_startup.is_some() {
             let center = ui.max_rect().center();
             ui.put(
                 Rect::from_center_size(center - vec2(0.0, 13.0), vec2(22.0, 22.0)),
@@ -1834,68 +1737,18 @@ impl eframe::App for App {
         }
         let ctx = ui.ctx().clone();
         let workspace = ui.max_rect();
-        let aspect = self.picture_aspect();
+        let aspect = self.media.picture_aspect();
         let show_panel = self.layout.update(
             &ctx,
             frame.winit_window().map(Arc::as_ref),
             workspace.size(),
-            self.sidebar.open,
+            self.library.sidebar.open,
             aspect,
             self.fullscreen,
         );
         let (screen, panel) = Layout::regions(workspace, show_panel);
         if let Some(panel) = panel {
-            let mut drop_hovered = false;
-            if self.sidebar.drop_tab().is_some()
-                && ui.input(|input| !input.raw.hovered_files.is_empty())
-            {
-                drop_hovered = self
-                    .layout
-                    .pointer(&ctx)
-                    .is_some_and(|point| panel.contains(point));
-                ctx.request_repaint_after(Duration::from_millis(50));
-            }
-            let can_edit_captions =
-                !self.subtitle_work_pending() && !self.player.captions_loading();
-            if let Some(action) = self.sidebar.show(
-                ui,
-                panel,
-                self.path.as_deref().map(|path| (path, self.queued)),
-                self.playback.time,
-                drop_hovered,
-                |ui| {
-                    self.learning.show(
-                        ui,
-                        &self.player,
-                        (
-                            self.selected_caption,
-                            self.track_translation
-                                .as_ref()
-                                .filter(|job| job.show_generated_track())
-                                .map(|job| job.display.as_slice()),
-                        ),
-                        self.playback.follow,
-                        can_edit_captions,
-                        (self.playback.translation_enabled
-                            && components::LOCAL
-                                .engine(subtitle_translation::Language::Russian)
-                                .is_some())
-                        .then_some(&self.translator),
-                    )
-                },
-            ) {
-                match action {
-                    Action::Open(path, queue) => self.open(&ctx, path, None, queue, false),
-                    Action::AddFiles => self.picker(&ctx, Picker::Playlist),
-                    Action::Forget(path) if self.path.as_ref() == Some(&path) => {
-                        self.history_forgotten = true
-                    }
-                    Action::Forget(_) => {}
-                    Action::ForgetAll => self.history_forgotten = true,
-                    Action::Subtitle(command) => self.learning_action(&ctx, command),
-                    Action::Time(action) => self.time_action(&ctx, action),
-                }
-            }
+            self.show_sidebar(ui, panel, &ctx);
         }
         ui.set_clip_rect(screen.intersect(ui.clip_rect()));
         let (pointer, activity) = ui.input(|i| {
@@ -1915,8 +1768,8 @@ impl eframe::App for App {
         }
         self.pointer = pointer;
 
-        let show_chrome = !self.player.is_playing()
-            || (self.player.is_loading() && !self.condense_preroll)
+        let show_chrome = !self.media.player.is_playing()
+            || (self.media.player.is_loading() && !self.study.condense_preroll)
             || self.menu.is_some()
             || matches!(self.video_dialog, Some(dialogs::Dialog::Alarm))
             || self.drag.is_some()
@@ -1925,7 +1778,7 @@ impl eframe::App for App {
             || pointer
                 .is_some_and(|p| screen.contains(p) && p.y > screen.bottom() - SEEK_OFFSET - 16.0);
         let show_controls =
-            show_chrome || (self.learning.media.study && self.playback.keep_study_controls);
+            show_chrome || (self.study.learning.media.study && self.playback.keep_study_controls);
         if !show_chrome && self.fullscreen {
             ctx.set_cursor_icon(egui::CursorIcon::None);
         }
@@ -1934,23 +1787,23 @@ impl eframe::App for App {
         let video_rect = aspect.map(|aspect| {
             Rect::from_center_size(screen.center(), layout::fit_size(screen.size(), aspect))
         });
-        if let Some(picture) = &self.picture
+        if let Some(picture) = &self.media.picture
             && let Some(rect) = video_rect
         {
             video::paint(
                 ui.painter(),
                 rect,
-                self.renderer.clone(),
+                self.media.renderer.clone(),
                 picture.clone(),
-                self.serial,
+                self.media.serial,
             );
         }
 
-        if self.show_stats && self.player.has_source() {
-            let mut text = self.player.diagnostics();
-            if let Some(node) = self.player.info.as_ref().and_then(|i| i.device) {
+        if self.media.show_stats && self.media.player.has_source() {
+            let mut text = self.media.player.diagnostics();
+            if let Some(node) = self.media.player.info.as_ref().and_then(|i| i.device) {
                 #[cfg(feature = "vaapi")]
-                let direct = self.picture.as_ref().is_some_and(|p| p.dma.is_some());
+                let direct = self.media.picture.as_ref().is_some_and(|p| p.dma.is_some());
                 #[cfg(not(feature = "vaapi"))]
                 let direct = false;
                 text.push_str(&format!(
@@ -1979,7 +1832,7 @@ impl eframe::App for App {
             Sense::click(),
         );
         self.video_context_menu(&response);
-        if !self.player.has_source() {
+        if !self.media.player.has_source() {
             self.empty(ui, screen);
             self.title_bar(ui, screen);
             self.show_video_dialog(&ctx, screen);
@@ -1993,7 +1846,7 @@ impl eframe::App for App {
                 if let Some(first) = first {
                     self.video_click(&ctx, first);
                     if first == ClickAction::Playback {
-                        self.playback_cue = None;
+                        self.media.playback_cue = None;
                     }
                 }
                 self.video_click(&ctx, self.mouse.double);
@@ -2006,9 +1859,15 @@ impl eframe::App for App {
             }
         }
 
-        let position = self.player.position();
-        let gpu_error = self.renderer.lock().unwrap().error.clone();
-        if let Some(err) = self.player.error.as_ref().or(gpu_error.as_ref()) {
+        let position = self.media.player.position();
+        let gpu_error = self
+            .media
+            .renderer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .error
+            .clone();
+        if let Some(err) = self.media.player.error.as_ref().or(gpu_error.as_ref()) {
             let galley = ui.painter().layout(
                 err.to_owned(),
                 FontId::proportional(16.0),
@@ -2019,7 +1878,7 @@ impl eframe::App for App {
             ui.painter()
                 .rect_filled(box_rect.expand(18.0), 10.0, Color32::from_black_alpha(230));
             ui.painter().galley(box_rect.min, galley, WHITE);
-        } else if self.player.is_loading() && self.picture.is_none() {
+        } else if self.media.player.is_loading() && self.media.picture.is_none() {
             ui.put(
                 Rect::from_center_size(screen.center(), vec2(40.0, 40.0)),
                 egui::Spinner::new().size(36.0),
@@ -2030,7 +1889,7 @@ impl eframe::App for App {
         }
         if show_controls {
             self.control_bar(ui, screen, position);
-            if let Some(notice) = &self.player.notice {
+            if let Some(notice) = &self.media.player.notice {
                 let at = Rect::from_min_max(
                     pos2(screen.left() + 18.0, screen.bottom() - 94.0),
                     pos2(screen.right() - 20.0, screen.bottom() - 72.0),
@@ -2049,9 +1908,12 @@ impl eframe::App for App {
                 ui,
                 screen,
                 self.playback.time,
-                self.player.duration().map(|duration| (duration, position)),
+                self.media
+                    .player
+                    .duration()
+                    .map(|duration| (duration, position)),
                 &mut self.clock_drag,
-                &mut self.learning.media.clock,
+                &mut self.study.learning.media.clock,
             );
         }
         self.clock.paint_alarm(ui, video_rect.unwrap_or(screen));
@@ -2062,7 +1924,7 @@ impl eframe::App for App {
         if response.hovered()
             && self.menu.is_none()
             && self.video_dialog.is_none()
-            && self.subtitle_editor.is_none()
+            && self.subtitles.subtitle_editor.is_none()
             && self.dialog.is_none()
             && self.drag.is_none()
             && !egui::Popup::is_any_open(&ctx)
@@ -2073,32 +1935,37 @@ impl eframe::App for App {
             }
         }
         if !show_controls {
-            self.preview.cancel();
+            self.media.preview.cancel();
         }
         if let Some(menu) = self.menu {
             self.settings(&ctx, screen, menu);
         }
         if self
+            .media
             .playback_cue
             .as_ref()
             .is_some_and(|cue| !cue.paint(ui, screen))
         {
-            self.playback_cue = None;
+            self.media.playback_cue = None;
         }
         self.show_video_dialog(&ctx, screen);
         self.show_subtitle_editor(&ctx);
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
-        self.translator.stop();
-        if let Some(job) = self.subtitle_job.take() {
+        self.subtitles.translator.stop();
+        if let Some(job) = self.subtitles.subtitle_job.take() {
             job.stop();
         }
         self.finish_overlay_drag();
         self.save_playback_preferences();
         self.save_history(true);
         if let Some(gl) = gl {
-            self.renderer.lock().unwrap().destroy(gl);
+            self.media
+                .renderer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .destroy(gl);
         }
     }
 }

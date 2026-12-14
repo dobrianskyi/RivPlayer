@@ -1,21 +1,29 @@
-use super::*;
+use super::{
+    Align2, App, Captions, Color32, FontId, Icon, Instant, Key, Learn, MAX_VOLUME, Menu,
+    PANEL_BACKGROUND, Picker, Pos2, RED, Rect, RichText, SEEK_OFFSET, Sense, TimeAction,
+    VOLUME_STEP, WHEEL_MAX_WAIT, WHEEL_SETTLE, WHITE, WheelSeek, button, dialogs, draw, egui, fit,
+    gradient, learning, named_button, pos2, seekbar, timestamp, vec2, volume_slider,
+};
 impl App {
     pub(super) fn queue_wheel_seek(&mut self, ctx: &egui::Context, steps: f32) {
         let now = Instant::now();
         let seek = self.wheel_seek.get_or_insert_with(|| WheelSeek {
-            target: self.player.position(),
+            target: self.media.player.position(),
             started: now,
             due: now,
         });
         seek.target = (seek.target + f64::from(steps) * f64::from(self.mouse.wheel_seconds))
-            .clamp(0.0, self.player.duration().unwrap_or(f64::MAX));
+            .clamp(0.0, self.media.player.duration().unwrap_or(f64::MAX));
         seek.due = (now + WHEEL_SETTLE).min(seek.started + WHEEL_MAX_WAIT);
-        self.preview.cancel();
+        self.media.preview.cancel();
         ctx.request_repaint();
     }
 
     pub(super) fn keyboard(&mut self, ctx: &egui::Context) {
-        if self.sidebar.editing() || self.video_dialog.is_some() || self.subtitle_editor.is_some() {
+        if self.library.sidebar.editing()
+            || self.video_dialog.is_some()
+            || self.subtitles.subtitle_editor.is_some()
+        {
             return;
         }
         let pressed = |key| ctx.input(|i| i.key_pressed(key));
@@ -28,7 +36,7 @@ impl App {
             }
             return;
         }
-        if self.menu.is_some() || self.dialog.is_some() || !self.player.has_source() {
+        if self.menu.is_some() || self.dialog.is_some() || !self.media.player.has_source() {
             return;
         }
         let shortcut = |key, modifiers| ctx.input_mut(|input| input.consume_key(modifiers, key));
@@ -57,10 +65,10 @@ impl App {
             self.toggle_playback();
         }
         if pressed(Key::M) {
-            self.player.toggle_mute();
+            self.media.player.toggle_mute();
         }
         if shortcut(Key::I, egui::Modifiers::NONE) {
-            self.show_stats = !self.show_stats;
+            self.media.show_stats = !self.media.show_stats;
         }
         if pressed(Key::C) {
             self.learning_action(ctx, Learn::Visible);
@@ -68,7 +76,7 @@ impl App {
         if pressed(Key::F) {
             self.fullscreen(ctx, !self.fullscreen);
         }
-        let position = self.player.position();
+        let position = self.media.player.position();
         for (key, delta) in [
             (Key::ArrowLeft, -5.0),
             (Key::ArrowRight, 5.0),
@@ -81,11 +89,12 @@ impl App {
         }
         for (key, delta) in [(Key::ArrowDown, -VOLUME_STEP), (Key::ArrowUp, VOLUME_STEP)] {
             if pressed(key) {
-                self.player
-                    .set_volume(((self.player.volume * 100.0).round() + delta) / 100.0);
+                self.media
+                    .player
+                    .set_volume(((self.media.player.volume * 100.0).round() + delta) / 100.0);
             }
         }
-        if let Some(duration) = self.player.duration() {
+        if let Some(duration) = self.media.player.duration() {
             for (i, key) in [
                 Key::Num0,
                 Key::Num1,
@@ -175,13 +184,13 @@ impl App {
         }
         let toggle =
             Rect::from_center_size(pos2(right - 18.0, rect.top() + 27.0), vec2(34.0, 34.0));
-        let (label, icon) = if self.sidebar.open {
+        let (label, icon) = if self.library.sidebar.open {
             ("Close library", Icon::PanelClose)
         } else {
             ("Open library", Icon::PanelOpen)
         };
         if named_button(ui, toggle, "library-toggle", label, icon).clicked() {
-            self.sidebar.toggle_open();
+            self.library.sidebar.toggle_open();
             self.menu = None;
             ui.ctx().request_repaint();
         }
@@ -213,7 +222,7 @@ impl App {
             pos2(rect.center().x, rect.bottom() - SEEK_OFFSET),
             vec2(right - left, 5.0),
         );
-        let duration = self.player.duration();
+        let duration = self.media.player.duration();
         let display_position = self
             .wheel_seek
             .as_ref()
@@ -226,34 +235,38 @@ impl App {
             self.wheel_seek = None;
         }
         if self.playback.show_ab {
-            self.learning.markers(ui, track, duration);
+            self.study.learning.markers(ui, track, duration);
             for (index, (label, hint, selected, enabled, action)) in [
                 (
                     "A",
                     "Set A ( [ )",
-                    self.learning.media.a.is_some(),
+                    self.study.learning.media.a.is_some(),
                     true,
                     Learn::Start,
                 ),
                 (
                     "B",
                     "Set B ( ] )",
-                    self.learning.media.b.is_some(),
-                    self.learning.media.a.is_some_and(|a| position - a >= 0.08),
+                    self.study.learning.media.b.is_some(),
+                    self.study
+                        .learning
+                        .media
+                        .a
+                        .is_some_and(|a| position - a >= 0.08),
                     Learn::End,
                 ),
                 (
                     "Loop",
                     "Toggle A–B (Shift+L)",
-                    self.learning.ab,
-                    self.learning.range().is_some(),
+                    self.study.learning.ab,
+                    self.study.learning.range().is_some(),
                     Learn::Toggle,
                 ),
                 (
                     "×",
                     "Clear A–B (Shift+R)",
                     false,
-                    self.learning.media.a.is_some() || self.learning.media.b.is_some(),
+                    self.study.learning.media.a.is_some() || self.study.learning.media.b.is_some(),
                     Learn::Reset,
                 ),
             ]
@@ -268,9 +281,9 @@ impl App {
             }
         }
 
-        let (icon, label) = if self.player.ended() {
+        let (icon, label) = if self.media.player.ended() {
             (Icon::Replay, "Replay")
-        } else if self.player.is_playing() {
+        } else if self.media.player.is_playing() {
             (Icon::Pause, "Pause (k)")
         } else {
             (Icon::Play, "Play (k)")
@@ -278,10 +291,10 @@ impl App {
         if named_button(ui, btn(left + step * 0.5), "play-pause", label, icon).clicked() {
             self.toggle_playback();
         }
-        let volume = if self.player.muted {
+        let volume = if self.media.player.muted {
             0.0
         } else {
-            self.player.volume
+            self.media.player.volume
         };
         let audio_icon = if volume == 0.0 {
             Icon::Mute
@@ -290,14 +303,14 @@ impl App {
         } else {
             Icon::Sound
         };
-        let label = if self.player.muted {
+        let label = if self.media.player.muted {
             "Unmute (m)"
         } else {
             "Mute (m)"
         };
         let sound = btn(left + step * 1.5);
         if button(ui, sound, label, audio_icon).clicked() {
-            self.player.toggle_mute();
+            self.media.player.toggle_mute();
         }
         let inline_volume = rect.width() >= 535.0;
         let volume_origin = if inline_volume {
@@ -337,7 +350,7 @@ impl App {
             let limit = if level >= 1.0 { MAX_VOLUME } else { limit };
             let adjusted = volume_slider(ui, slider, volume_id, level, limit).unwrap_or(level);
             if adjusted != volume {
-                self.player.set_volume(adjusted);
+                self.media.player.set_volume(adjusted);
                 ui.ctx().request_repaint();
             }
         }
@@ -369,7 +382,7 @@ impl App {
         if button(ui, study, "Language learning", Icon::Translate).clicked() {
             self.menu = (self.menu != Some(Menu::Study)).then_some(Menu::Study);
         }
-        if self.learning.media.study {
+        if self.study.learning.media.study {
             p.rect_filled(
                 Rect::from_center_size(study.center() + vec2(0., 12.), vec2(22., 2.)),
                 1.,
@@ -405,26 +418,32 @@ impl App {
         }
         if let (Some(time), Some(duration)) = (seek_hover, duration) {
             let key = self
+                .media
                 .player
                 .info
                 .as_ref()
                 .and_then(|info| info.current_video);
             let tolerance = (duration * 20.0 / f64::from(track.width())).clamp(0.35, 8.0);
-            let image = if let Some(file) = self
-                .path
-                .as_ref()
-                .filter(|_| key.is_some() && !self.player.is_loading() && self.wheel_seek.is_none())
-            {
-                self.storyboard
+            let image = if let Some(file) = self.library.path.as_ref().filter(|_| {
+                key.is_some() && !self.media.player.is_loading() && self.wheel_seek.is_none()
+            }) {
+                self.media
+                    .storyboard
                     .as_mut()
                     .filter(|board| Some(board.track()) == key)
                     .and_then(|board| board.image(ui.ctx(), time))
                     .or_else(|| {
-                        self.preview
-                            .get(ui.ctx(), file, key, time, tolerance, self.network_file)
+                        self.media.preview.get(
+                            ui.ctx(),
+                            file,
+                            key,
+                            time,
+                            tolerance,
+                            self.media.network_file,
+                        )
                     })
             } else {
-                self.preview.cancel();
+                self.media.preview.cancel();
                 None
             };
             let height = if image.is_some() { 121.0_f32 } else { 26.0 }
@@ -463,7 +482,7 @@ impl App {
                 WHITE,
             );
         } else {
-            self.preview.cancel();
+            self.media.preview.cancel();
         }
     }
 
@@ -472,7 +491,7 @@ impl App {
             self.menu = (!matches!(self.menu, Some(Menu::Subtitles | Menu::SubtitleLanguage)))
                 .then_some(Menu::Subtitles);
         }
-        if self.player.captions != Captions::Off {
+        if self.media.player.captions != Captions::Off {
             let center = rect.center() + vec2(0.0, 12.0);
             ui.painter()
                 .rect_filled(Rect::from_center_size(center, vec2(22.0, 2.0)), 1.0, RED);

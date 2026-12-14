@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
-    sync::{atomic::AtomicBool, mpsc},
+    sync::{atomic::Ordering, mpsc},
     time::Duration,
 };
 
@@ -48,6 +48,7 @@ struct Drag {
 }
 
 pub struct Rows {
+    _cancel: rivplayer::worker::Cancellation,
     drag: Option<Drag>,
     requested: HashSet<PathBuf>,
     tasks: mpsc::SyncSender<PathBuf>,
@@ -66,11 +67,13 @@ impl Rows {
     pub fn new(ctx: egui::Context) -> Self {
         let (tasks, queued) = mpsc::sync_channel::<PathBuf>(6);
         let (ready, results) = mpsc::sync_channel(6);
-        std::thread::spawn(move || {
-            // SAFETY: on Linux, who=0 sets the priority of only this thread.
-            unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 9) };
-            let cancel = AtomicBool::new(false);
+        let guard = rivplayer::worker::Cancellation::default();
+        let cancel = guard.flag();
+        rivplayer::worker::detached("cover-art", move || {
             while let Ok(path) = queued.recv() {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
                 let source = LocalFile(path.clone());
                 let (duration, frame) =
                     engine::sample_preview(&source, 0.35, None, &cancel).unwrap_or_default();
@@ -97,6 +100,7 @@ impl Rows {
             }
         });
         Self {
+            _cancel: guard,
             drag: None,
             requested: HashSet::new(),
             tasks,

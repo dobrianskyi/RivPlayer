@@ -412,7 +412,7 @@ impl Sidebar {
             Edit::Reveal(path) => {
                 let errors = self.reveal_error.0.clone();
                 let ctx = ctx.clone();
-                std::thread::spawn(move || {
+                rivplayer::worker::foreground("reveal-file", move || {
                     if let Err(error) = file_manager::reveal(&path) {
                         let _ = errors.send(format!("{error:#}"));
                         ctx.request_repaint();

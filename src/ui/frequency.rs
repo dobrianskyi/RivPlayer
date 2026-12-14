@@ -1,4 +1,8 @@
-use std::{collections::HashMap, ops::Range, sync::LazyLock};
+use std::{
+    collections::HashMap,
+    ops::Range,
+    sync::{Arc, LazyLock},
+};
 
 use eframe::egui::{self, Color32, FontId, TextFormat, text::LayoutJob};
 use rivplayer::engine::Cue;
@@ -14,7 +18,7 @@ pub const BANDS: [(&str, Color32); 6] = [
 
 /// Band of each word of the shared learner list (10,099 words); words
 /// beyond 5,000 share the last band with words outside the list.
-static INDEX: LazyLock<HashMap<&'static str, usize>> = LazyLock::new(|| {
+static INDEX: LazyLock<HashMap<Arc<str>, usize>> = LazyLock::new(|| {
     super::dictionary::rows::<1>("SELECT word FROM frequency ORDER BY rank")
         .into_iter()
         .enumerate()
@@ -23,7 +27,7 @@ static INDEX: LazyLock<HashMap<&'static str, usize>> = LazyLock::new(|| {
 });
 
 /// Forms counted under a list headword (went -> go, shoes -> shoe).
-static ALIASES: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
+static ALIASES: LazyLock<HashMap<Arc<str>, Arc<str>>> = LazyLock::new(|| {
     super::dictionary::rows::<2>("SELECT form,base FROM frequency_aliases")
         .into_iter()
         .map(|[form, base]| (form, base))
@@ -184,7 +188,7 @@ fn counts_spoken_forms_and_preserves_the_rendered_line() {
         .into_iter()
         .enumerate()
     {
-        assert_eq!(band(word), (i / 1000).min(BANDS.len() - 1));
+        assert_eq!(band(&word), (i / 1000).min(BANDS.len() - 1));
     }
 }
 

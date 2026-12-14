@@ -1,4 +1,9 @@
-use super::*;
+use super::{
+    App, Arc, BitmapFrame, Captions, Color32, CondensedPosition, Duration, FORWARD_SKIP_LEAD,
+    FontId, Icon, Pos2, Rect, SEEK_OFFSET, Sense, TranslationEngine, TranslationSurface, WHITE,
+    components, controls, cue_variants, egui, learning, overlays, pos2, study,
+    subtitle_translation, vec2,
+};
 pub(super) struct BitmapOverlay {
     frame: Arc<BitmapFrame>,
     textures: Vec<(Rect, egui::TextureHandle)>,
@@ -7,32 +12,37 @@ pub(super) struct BitmapOverlay {
 impl App {
     pub(super) fn condense_playback(&mut self, ctx: &egui::Context) {
         if !self.playback.condense
-            || !self.player.is_playing()
-            || self.player.is_loading()
-            || self.player.error.is_some()
-            || self.player.repeat().is_some()
-            || self.player.captions_loading()
-            || self.player.forward_skip_pending()
+            || !self.media.player.is_playing()
+            || self.media.player.is_loading()
+            || self.media.player.error.is_some()
+            || self.media.player.repeat().is_some()
+            || self.media.player.captions_loading()
+            || self.media.player.forward_skip_pending()
             || self.drag.is_some()
             || self.wheel_seek.is_some()
         {
             return;
         }
-        let position = self.player.position();
-        let cues = self.player.cues(self.selected_caption);
+        let position = self.media.player.position();
+        let cues = self.media.player.cues(self.subtitles.selected_caption);
         let start = self
+            .media
             .player
-            .cue_start(self.selected_caption, position)
+            .cue_start(self.subtitles.selected_caption, position)
             .min(cues.len());
         let cues = &cues[start.saturating_sub(1)..];
         match learning::condensed_position(cues, position) {
             Some(CondensedPosition::PlayUntil(end)) => {
-                let rate = self.player.rate();
+                let rate = self.media.player.rate();
                 let latest = position + FORWARD_SKIP_LEAD * rate;
                 if let Some(skip) = learning::next_condensed_skip(cues, end, latest)
-                    && self.player.duration().is_none_or(|end| skip.target() < end)
+                    && self
+                        .media
+                        .player
+                        .duration()
+                        .is_none_or(|end| skip.target() < end)
                 {
-                    self.player.set_forward_skip(Some(skip));
+                    self.media.player.set_forward_skip(Some(skip));
                     ctx.request_repaint();
                     return;
                 }
@@ -42,14 +52,14 @@ impl App {
                 }
             }
             Some(CondensedPosition::JumpTo(start))
-                if self.player.duration().is_none_or(|end| start < end) =>
+                if self.media.player.duration().is_none_or(|end| start < end) =>
             {
                 self.seek_to(start);
-                self.condense_preroll = true;
+                self.study.condense_preroll = true;
             }
             Some(CondensedPosition::JumpTo(_) | CondensedPosition::End) => {
-                self.player.finish();
-                self.mpris_seeked = true;
+                self.media.player.finish();
+                self.media.mpris_seeked = true;
             }
             None => {}
         }
@@ -63,22 +73,23 @@ impl App {
         controls: bool,
         time: f64,
     ) {
-        let placement = &mut self.learning.media.caption;
+        let placement = &mut self.study.learning.media.caption;
         let scale = placement.scale();
-        if let Some(frame) = self.player.bitmap_at(time)
+        if let Some(frame) = self.media.player.bitmap_at(time)
             && let Some(video_rect) = video_rect
         {
             if self
+                .subtitles
                 .bitmap_captions
                 .as_ref()
                 .is_none_or(|cache| !Arc::ptr_eq(&cache.frame, &frame))
             {
-                self.bitmap_captions = Some(BitmapOverlay {
+                self.subtitles.bitmap_captions = Some(BitmapOverlay {
                     textures: bitmap_textures(ui, &frame),
                     frame,
                 });
             }
-            let textures = &self.bitmap_captions.as_ref().unwrap().textures;
+            let textures = &self.subtitles.bitmap_captions.as_ref().unwrap().textures;
             if textures.is_empty() {
                 return;
             }
@@ -103,7 +114,7 @@ impl App {
             } else {
                 0.0
             };
-            let placed = self.caption_drag.place(
+            let placed = self.subtitles.caption_drag.place(
                 ui,
                 "captions-overlay",
                 default.translate(vec2(0.0, -shift)),
@@ -120,22 +131,25 @@ impl App {
                     WHITE,
                 );
             }
-            self.variants.retain_current_cue(None);
+            self.subtitles.variants.retain_current_cue(None);
             return;
         }
-        self.bitmap_captions = None;
+        self.subtitles.bitmap_captions = None;
         let mut toggle = None;
-        let text = if self.learning.media.study && self.player.captions != Captions::Off {
+        let text = if self.study.learning.media.study && self.media.player.captions != Captions::Off
+        {
             let job = self
+                .subtitles
                 .track_translation
                 .as_ref()
                 .filter(|job| job.show_generated_track());
             let cues = job.map_or_else(
-                || self.player.cues(self.player.captions),
+                || self.media.player.cues(self.media.player.captions),
                 |j| j.display.as_slice(),
             );
-            let track_engine = if self.player.captions == Captions::Sidecar {
-                self.player
+            let track_engine = if self.media.player.captions == Captions::Sidecar {
+                self.media
+                    .player
                     .sidecar_path()
                     .and_then(TranslationEngine::from_path)
             } else {
@@ -145,7 +159,10 @@ impl App {
             let mut active = Vec::new();
             let mut toggle_line = 0;
             let from = if job.is_none() {
-                self.player.cue_start(self.player.captions, time).min(until)
+                self.media
+                    .player
+                    .cue_start(self.media.player.captions, time)
+                    .min(until)
             } else {
                 0
             };
@@ -171,36 +188,38 @@ impl App {
                     has_russian: !russian.is_empty(),
                 });
             }
-            self.variants
+            self.subtitles
+                .variants
                 .retain_current_cue(toggle.as_ref().map(|cue| &cue.key));
             if let Some(cue) = &toggle
-                && let Some(ru) = self.variants.selected(&cue.key)
+                && let Some(ru) = self.subtitles.variants.selected(&cue.key)
             {
                 active[toggle_line] = format!("{}\n{ru}", cue.key.english);
             }
             if active.is_empty() {
-                self.player.caption_at(time)
+                self.media.player.caption_at(time)
             } else {
                 Some(active.join("\n"))
             }
         } else {
-            self.variants.retain_current_cue(None);
-            self.player.caption_at(time)
+            self.subtitles.variants.retain_current_cue(None);
+            self.media.player.caption_at(time)
         };
         let text = match text {
             Some(text) => text,
-            None if self.learning.media.study
+            None if self.study.learning.media.study
                 && self.playback.captions
-                && (self.learning.media.a.is_some() || self.learning.media.b.is_some()) =>
+                && (self.study.learning.media.a.is_some()
+                    || self.study.learning.media.b.is_some()) =>
             {
                 String::new()
             }
             None => return,
         };
         let size = (rect.height() * 0.048).clamp(16.0, 40.0) * scale;
-        if self.learning.media.study {
+        if self.study.learning.media.study {
             if let Some(action) = study::paint(
-                &mut self.caption_words,
+                &mut self.study.caption_words,
                 ui,
                 rect,
                 caption_bottom(rect, controls),
@@ -209,49 +228,51 @@ impl App {
                 study::DisplayOptions {
                     dual: self.playback.dual,
                     colors: self.playback.grammar,
-                    frequency_colors: self.learning.media.frequency_colors,
-                    show_frequency_legend: !self.learning.media.hide_frequency_legend,
-                    looping: self.learning.cue_loop.is_some(),
-                    has_a: self.learning.media.a.is_some(),
-                    has_b: self.learning.media.b.is_some(),
-                    playing: self.player.is_playing()
-                        && (self.learning.ab || self.learning.range().is_none()),
-                    rate: self.player.rate(),
+                    frequency_colors: self.study.learning.media.frequency_colors,
+                    show_frequency_legend: !self.study.learning.media.hide_frequency_legend,
+                    looping: self.study.learning.cue_loop.is_some(),
+                    has_a: self.study.learning.media.a.is_some(),
+                    has_b: self.study.learning.media.b.is_some(),
+                    playing: self.media.player.is_playing()
+                        && (self.study.learning.ab || self.study.learning.range().is_none()),
+                    rate: self.media.player.rate(),
                     variant: toggle
                         .as_ref()
-                        .filter(|cue| self.variants.can_switch(cue))
-                        .map(|cue| self.variants.button(cue)),
+                        .filter(|cue| self.subtitles.variants.can_switch(cue))
+                        .map(|cue| self.subtitles.variants.button(cue)),
                 },
             ) {
                 match action {
                     study::Action::Playback(command) => self.learning_action(ui.ctx(), command),
                     study::Action::ToggleTranslation => {
-                        if let (Some(cue), Some(video)) = (toggle, self.path.clone()) {
+                        if let (Some(cue), Some(video)) = (toggle, self.library.path.clone()) {
                             self.playback.dual = true;
                             self.save_playback_preferences();
-                            if let Err(error) = self.variants.toggle(
+                            if let Err(error) = self.subtitles.variants.toggle(
                                 ui.ctx(),
                                 &video,
-                                &self.sidebar.db,
+                                &self.library.sidebar.db,
                                 cue,
-                                self.player.sidecar_path(),
+                                self.media.player.sidecar_path(),
                             ) {
-                                self.player.notice = Some(format!("Subtitle variant · {error:#}"));
+                                self.media.player.notice =
+                                    Some(format!("Subtitle variant · {error:#}"));
                             }
                         }
                     }
                     study::Action::Speed(rate) => {
-                        if self.player.rate() != rate {
-                            self.player.set_rate(rate);
+                        if self.media.player.rate() != rate {
+                            self.media.player.set_rate(rate);
                             self.save_playback_preferences();
                         }
                     }
                     study::Action::Save(word, meaning, sentence) => {
-                        self.player.notice =
-                            Some(match self.sidebar.save_word(&word, &meaning, &sentence) {
+                        self.media.player.notice = Some(
+                            match self.library.sidebar.save_word(&word, &meaning, &sentence) {
                                 Ok(()) => format!("Saved to Words · {word}"),
                                 Err(err) => format!("Saving word · {err:#}"),
-                            });
+                            },
+                        );
                     }
                 }
             }
@@ -260,6 +281,7 @@ impl App {
         let padding = vec2(6.0, 1.0) * scale;
         let line_spacing = 3.0 * scale;
         let translation = self
+            .subtitles
             .translator
             .view(TranslationSurface::Video)
             .filter(|translation| translation.source == text);
@@ -305,7 +327,7 @@ impl App {
             pos2(rect.center().x - width * 0.5, bottom - height),
             vec2(width, height),
         );
-        let placed = self.caption_drag.place(
+        let placed = self.subtitles.caption_drag.place(
             ui,
             "captions-overlay",
             default,
@@ -360,15 +382,15 @@ impl App {
             0.74,
         );
         if let Some(target) = subtitle_translation::choose(response, &text)
-            && let Some(video) = self.path.clone()
+            && let Some(video) = self.library.path.clone()
         {
-            if self.player.is_playing() {
+            if self.media.player.is_playing() {
                 self.toggle_playback();
             }
-            self.translator.request(
+            self.subtitles.translator.request(
                 ui.ctx(),
                 &video,
-                &self.sidebar.db,
+                &self.library.sidebar.db,
                 text,
                 TranslationSurface::Video,
                 target,

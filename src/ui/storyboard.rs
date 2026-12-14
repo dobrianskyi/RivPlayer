@@ -7,13 +7,9 @@ use std::{
     collections::hash_map::DefaultHasher,
     fs::{self, File},
     hash::{Hash, Hasher},
-    io::Write,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::Ordering,
     time::{Duration, SystemTime},
 };
 
@@ -26,7 +22,7 @@ type Frame = (f64, Vec<u8>);
 pub struct Storyboard {
     track: u32,
     interval: f64,
-    cancel: Arc<AtomicBool>,
+    _cancel: rivplayer::worker::Cancellation,
     receiver: Receiver<Frame>,
     frames: Vec<Frame>,
     texture: Option<(usize, TextureHandle)>,
@@ -46,11 +42,10 @@ impl Storyboard {
         ctx: Context,
     ) -> Self {
         let interval = (duration / FRAMES as f64).max(5.0);
-        let cancel = Arc::new(AtomicBool::new(false));
-        let stop = cancel.clone();
+        let cancel = rivplayer::worker::Cancellation::default();
+        let stop = cancel.flag();
         let (tx, receiver) = unbounded();
-        std::thread::spawn(move || {
-            rivplayer::source::background_io();
+        rivplayer::worker::detached("storyboard", move || {
             let cache = cache_path(&file, track, origin, duration);
             if let Some(path) = &cache
                 && let Ok(frames) = load(path)
@@ -104,7 +99,7 @@ impl Storyboard {
         Self {
             track,
             interval,
-            cancel,
+            _cancel: cancel,
             receiver,
             frames: Vec::new(),
             texture: None,
@@ -143,14 +138,8 @@ impl Storyboard {
     }
 }
 
-impl Drop for Storyboard {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
-}
-
 pub fn clean_on_startup() {
-    std::thread::spawn(|| {
+    rivplayer::worker::detached("storyboard-cleanup", || {
         if let Some(dir) = cache_directory() {
             prune(&dir);
         }
@@ -158,11 +147,7 @@ pub fn clean_on_startup() {
 }
 
 fn cache_directory() -> Option<PathBuf> {
-    let root = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".cache")))?;
-    Some(root.join("rivplayer/previews/v1"))
+    Some(rivplayer::files::xdg_dir("XDG_CACHE_HOME", ".cache")?.join("rivplayer/previews/v1"))
 }
 
 pub use rivplayer::source::is_network_file;
@@ -193,9 +178,8 @@ fn cache_path(file: &Path, track: u32, origin: f64, duration: f64) -> Option<Pat
 fn save(path: &Path, raw: &[u8]) -> Result<()> {
     let dir = path.parent().unwrap();
     fs::create_dir_all(dir)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    tmp.write_all(&miniz_oxide::deflate::compress_to_vec_zlib(raw, 1))?;
-    tmp.persist(path)?;
+    rivplayer::files::stage(path, &miniz_oxide::deflate::compress_to_vec_zlib(raw, 1))?
+        .persist(path)?;
     prune(dir);
     Ok(())
 }
@@ -283,7 +267,7 @@ mod tests {
         engine::run(
             &LocalFile(file.clone()),
             Default::default(),
-            &AtomicBool::new(false),
+            &std::sync::atomic::AtomicBool::new(false),
             |e| {
                 if let engine::Event::Info(i) = e {
                     info = Some(i);
