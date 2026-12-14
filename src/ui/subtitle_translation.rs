@@ -46,7 +46,7 @@ impl Language {
             .chars()
             .filter(|ch| matches!(ch, '\u{0400}'..='\u{052f}'))
             .count();
-        if cyrillic > letters / 2 {
+        if cyrillic >= 3 || cyrillic > letters / 2 {
             Self::English
         } else {
             Self::Russian
@@ -126,11 +126,11 @@ impl Engine {
     }
 }
 
-#[derive(PartialEq, Eq)]
-struct Prompt {
-    engine: Engine,
-    source: String,
-    target: Language,
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Prompt {
+    pub engine: Engine,
+    pub source: String,
+    pub target: Language,
 }
 
 impl Prompt {
@@ -147,9 +147,15 @@ impl Prompt {
     }
 }
 
-pub struct View {
+type Alternative = (PathBuf, super::cue_variants::CueKey);
+struct Request {
+    id: u64,
     video: PathBuf,
-    engine: Engine,
+    prompt: Prompt,
+    legacy: Option<String>,
+    alternative: Option<Alternative>,
+}
+pub struct View {
     id: u64,
     pub source: String,
     pub target: Language,
@@ -190,59 +196,58 @@ impl Translator {
         let Some(engine) = super::components::LOCAL.engine(target) else {
             return;
         };
-        if let Some(result) =
-            super::translation_files::lookup(video, db, engine, target, &source).transpose()
-        {
-            self.serial = self.serial.wrapping_add(1);
-            self.view = Some(View {
-                id: self.serial,
-                video: video.into(),
-                engine,
+        self.start(
+            ctx,
+            video,
+            db,
+            surface,
+            Prompt {
                 source,
                 target,
-                surface,
-                result: Some(result.map_err(|err| format!("{err:#}"))),
-            });
-            ctx.request_repaint();
-        } else {
-            self.request_with(ctx, video, source, surface, target, engine);
-        }
+                engine,
+            },
+            None,
+        );
     }
-
-    pub fn request_with(
+    pub(super) fn start(
         &mut self,
         ctx: &egui::Context,
         video: &Path,
-        source: String,
+        db: &super::library::Library,
         surface: Surface,
-        target: Language,
-        engine: Engine,
+        prompt: Prompt,
+        alternative: Option<Alternative>,
     ) {
         self.serial = self.serial.wrapping_add(1);
         let id = self.serial;
         self.view = Some(View {
             id,
-            video: video.into(),
-            engine,
-            source: source.clone(),
-            target,
+            source: prompt.source.clone(),
+            target: prompt.target,
             surface,
             result: None,
         });
-        let prompt = Prompt {
-            source,
-            target,
-            engine,
-        };
-        if let Err(error) = self.submit(ctx, (id, prompt)) {
+        let legacy = db.legacy_translation(prompt.engine, prompt.target, &prompt.source);
+        if let Err(error) = legacy.and_then(|legacy| {
+            self.submit(
+                ctx,
+                Request {
+                    id,
+                    video: video.into(),
+                    prompt,
+                    legacy,
+                    alternative,
+                },
+            )
+        }) {
             self.view.as_mut().unwrap().result = Some(Err(format!("{error:#}")));
         }
         ctx.request_repaint();
     }
 
-    fn submit(&mut self, ctx: &egui::Context, request: (u64, Prompt)) -> Result<()> {
+    fn submit(&mut self, ctx: &egui::Context, request: Request) -> Result<()> {
         ensure!(
-            request.1.source.chars().count() <= 1000,
+            request.prompt.source.chars().count() <= 1000,
             "This subtitle is too long to translate"
         );
         if self
@@ -279,17 +284,7 @@ impl Translator {
         *worker.heartbeat.lock().unwrap() = Some(Instant::now());
         for (id, result) in worker.responses.try_iter() {
             if let Some(view) = self.view.as_mut().filter(|view| view.id == id) {
-                view.result = Some(result.and_then(|text| {
-                    super::translation_files::save(
-                        &view.video,
-                        view.engine,
-                        view.target,
-                        &view.source,
-                        &text,
-                    )
-                    .map_err(|err| format!("{err:#}"))?;
-                    Ok(text)
-                }));
+                view.result = Some(result);
             }
         }
         if worker.thread.is_finished() {
@@ -305,7 +300,11 @@ impl Translator {
     pub fn stop(&mut self) {
         if let Some(worker) = self.worker.take() {
             *worker.heartbeat.lock().unwrap() = None;
-            let _ = worker.thread.join();
+            // Cancellation can race a network filesystem sync. Dropping the
+            // handle lets the worker close its server after that write completes.
+            if worker.thread.is_finished() {
+                let _ = worker.thread.join();
+            }
         }
     }
 }
@@ -317,7 +316,7 @@ impl Drop for Translator {
 }
 
 struct Worker {
-    requests: mpsc::Sender<(u64, Prompt)>,
+    requests: mpsc::Sender<Request>,
     responses: mpsc::Receiver<(u64, Result<String, String>)>,
     heartbeat: Arc<Mutex<Option<Instant>>>,
     thread: thread::JoinHandle<()>,
@@ -325,7 +324,7 @@ struct Worker {
 
 impl Worker {
     fn start(ctx: egui::Context) -> Result<Self> {
-        let (requests, incoming) = mpsc::channel::<(u64, Prompt)>();
+        let (requests, incoming) = mpsc::channel::<Request>();
         let (outgoing, responses) = mpsc::channel();
         let heartbeat = Arc::new(Mutex::new(Some(Instant::now())));
         let alive = heartbeat.clone();
@@ -341,19 +340,41 @@ impl Worker {
                 };
                 let mut mozilla = None;
                 let mut hy_mt = None;
+                let mut tracks = super::cue_variants::TrackCache::default();
                 let mut cache = VecDeque::<(Prompt, String)>::new();
                 while running() {
-                    let (mut id, mut prompt) = match incoming.recv_timeout(IO_POLL) {
+                    let mut request = match incoming.recv_timeout(IO_POLL) {
                         Ok(request) => request,
                         Err(mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     };
                     // Only the most recently selected line needs a reply.
                     if let Some(latest) = incoming.try_iter().last() {
-                        (id, prompt) = latest;
+                        request = latest;
                     }
-                    let result =
-                        if let Some((_, text)) = cache.iter().find(|(key, _)| key == &prompt) {
+                    let Request {
+                        id,
+                        video,
+                        prompt,
+                        legacy,
+                        alternative,
+                    } = request;
+                    let result = (|| -> Result<String> {
+                        if let Some(text) = super::translation_files::lookup(
+                            &video,
+                            legacy,
+                            prompt.engine,
+                            prompt.target,
+                            &prompt.source,
+                        )? {
+                            return Ok(text);
+                        }
+                        let result = if let Some(text) = alternative.and_then(|(path, key)| {
+                            tracks.exported_translation(&path, prompt.engine, &key)
+                        }) {
+                            Ok(text)
+                        } else if let Some((_, text)) = cache.iter().find(|(key, _)| key == &prompt)
+                        {
                             Ok(text.clone())
                         } else {
                             let server = match prompt.engine {
@@ -365,12 +386,22 @@ impl Worker {
                                 if cache.len() == 96 {
                                     cache.pop_front();
                                 }
-                                cache.push_back((prompt, text.clone()));
+                                cache.push_back((prompt.clone(), text.clone()));
                             } else {
                                 *server = None;
                             }
                             result
                         };
+                        let text = result?;
+                        super::translation_files::save(
+                            &video,
+                            prompt.engine,
+                            prompt.target,
+                            &prompt.source,
+                            &text,
+                        )?;
+                        Ok(text)
+                    })();
                     let _ = outgoing.send((id, result.map_err(|error| format!("{error:#}"))));
                     ctx.request_repaint();
                 }
@@ -635,12 +666,24 @@ fn request(
     Ok((code, response.split_off(end + 4)))
 }
 
+enum CheckpointOp {
+    Append(usize, Cue),
+    Finish(PathBuf),
+    Sync,
+}
+enum Saved {
+    Cue(Cue),
+    Finished(PathBuf),
+}
+
 pub struct TrackTranslation {
     pub engine: Engine,
     cues: Vec<Cue>,
     pub display: Vec<Cue>,
     done: usize,
-    checkpoint: super::translation_checkpoint::Checkpoint,
+    writes: mpsc::Sender<(CheckpointOp, Option<egui::Context>)>,
+    saved: mpsc::Receiver<Result<Saved>>,
+    writing: bool,
     pub paused: bool,
     translator: Translator,
     pub original: super::preferences::OriginalSubtitles,
@@ -653,17 +696,47 @@ impl TrackTranslation {
         original: super::preferences::OriginalSubtitles,
         engine: Engine,
     ) -> Result<Self> {
-        let (checkpoint, saved) =
+        let (mut checkpoint, saved) =
             super::translation_checkpoint::Checkpoint::open(video, cues, engine)?;
         let done = saved.len();
         let mut display = saved;
         display.extend_from_slice(&cues[done..]);
+        let (writes, requests) = mpsc::channel::<(CheckpointOp, Option<egui::Context>)>();
+        let (responses, saved) = mpsc::channel();
+        thread::Builder::new()
+            .name("translation-checkpoint".into())
+            .spawn(move || {
+                rivplayer::source::background_io();
+                for (command, ctx) in requests {
+                    let result = match command {
+                        CheckpointOp::Append(index, cue) => {
+                            checkpoint.append(index, &cue).map(|()| Saved::Cue(cue))
+                        }
+                        CheckpointOp::Finish(path) => checkpoint.finish(&path).map(Saved::Finished),
+                        CheckpointOp::Sync => {
+                            if let Err(e) = checkpoint.sync() {
+                                eprintln!("Checkpoint sync: {e}");
+                            }
+                            continue;
+                        }
+                    };
+                    if responses.send(result).is_err() {
+                        break;
+                    }
+                    if let Some(ctx) = ctx {
+                        ctx.request_repaint();
+                    }
+                }
+                let _ = checkpoint.sync();
+            })?;
         Ok(Self {
             engine,
             cues: cues.to_vec(),
             display,
             done,
-            checkpoint,
+            writes,
+            saved,
+            writing: false,
             paused: false,
             translator: Translator::default(),
             original,
@@ -699,6 +772,7 @@ impl TrackTranslation {
 
     pub fn pause(&mut self) {
         self.paused = true;
+        let _ = self.writes.send((CheckpointOp::Sync, None));
         self.translator = Translator::default();
     }
 
@@ -708,13 +782,33 @@ impl TrackTranslation {
         video: &Path,
         db: &super::library::Library,
     ) -> Result<Option<PathBuf>> {
+        if self.writing {
+            let result = match self.saved.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return Ok(None),
+                Err(_) => bail!("Checkpoint worker stopped"),
+            };
+            self.writing = false;
+            match result? {
+                Saved::Cue(cue) => {
+                    self.display[self.done] = cue;
+                    self.done += 1;
+                    ctx.request_repaint();
+                    return Ok(None);
+                }
+                Saved::Finished(path) => return Ok(Some(path)),
+            }
+        }
         if self.paused {
             return Ok(None);
         }
         self.translator.poll(ctx);
         let index = self.done;
         let Some(cue) = self.cues.get(index) else {
-            return self.checkpoint.finish(video).map(Some);
+            self.writes
+                .send((CheckpointOp::Finish(video.into()), Some(ctx.clone())))?;
+            self.writing = true;
+            return Ok(None);
         };
         let (mut en, mut ru) = super::study::lines(&cue.text);
         let target = if en.is_empty() {
@@ -729,18 +823,18 @@ impl TrackTranslation {
                 Some(Err(error)) => bail!("Subtitle {} · {error}", index + 1),
                 Some(Ok(text)) => text.split_whitespace().collect::<Vec<_>>().join(" "),
             }
-        } else if let Some(value) =
-            super::translation_files::lookup(video, db, self.engine, target, source)?
-        {
-            value
         } else {
-            self.translator.request_with(
+            self.translator.start(
                 ctx,
                 video,
-                source.clone(),
+                db,
                 Surface::Video,
-                target,
-                self.engine,
+                Prompt {
+                    source: source.clone(),
+                    target,
+                    engine: self.engine,
+                },
+                None,
             );
             return Ok(None);
         };
@@ -754,9 +848,9 @@ impl TrackTranslation {
             end: cue.end,
             text: format!("{en}\n{ru}"),
         };
-        self.checkpoint.append(index, &translated)?;
-        self.display[index] = translated;
-        self.done += 1;
+        self.writes
+            .send((CheckpointOp::Append(index, translated), Some(ctx.clone())))?;
+        self.writing = true;
         self.translator.clear();
         ctx.request_repaint();
         Ok(None)
@@ -794,14 +888,30 @@ mod track_tests {
         let open = || TrackTranslation::new(&video, &cues, original.clone(), Engine::HyMt);
         let mut job = open()?;
         assert!(!job.show_generated_track());
-        job.poll(&ctx, &video, &db)?;
+        let start = Instant::now();
+        while job.done == 0 {
+            ensure!(start.elapsed().as_secs() < 5);
+            job.poll(&ctx, &video, &db)?;
+            thread::yield_now();
+        }
         drop(job);
 
-        let mut resumed = open()?;
+        let mut resumed = loop {
+            match open() {
+                Ok(job) => break job,
+                Err(e) if start.elapsed().as_secs() >= 5 => return Err(e),
+                Err(_) => thread::yield_now(),
+            }
+        };
         assert_eq!(resumed.done, 1);
         assert!(!resumed.show_generated_track());
-        resumed.poll(&ctx, &video, &db)?;
-        let path = resumed.poll(&ctx, &video, &db)?.unwrap();
+        let path = loop {
+            ensure!(start.elapsed().as_secs() < 5);
+            if let Some(path) = resumed.poll(&ctx, &video, &db)? {
+                break path;
+            }
+            thread::yield_now();
+        };
         assert!(!resumed.show_generated_track());
         let saved = rivplayer::engine::read_sidecar(&path)?;
         assert_eq!(saved.len(), 2);

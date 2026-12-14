@@ -52,20 +52,20 @@ impl Storyboard {
         std::thread::spawn(move || {
             rivplayer::source::background_io();
             let cache = cache_path(&file, track, origin, duration);
-            if let Some(path) = &cache {
-                if let Ok(frames) = load(path) {
-                    for frame in frames {
-                        if tx.send(frame).is_err() {
-                            return;
-                        }
+            if let Some(path) = &cache
+                && let Ok(frames) = load(path)
+            {
+                for frame in frames {
+                    if tx.send(frame).is_err() {
+                        return;
                     }
-                    let _ = File::options()
-                        .write(true)
-                        .open(path)
-                        .and_then(|f| f.set_modified(SystemTime::now()));
-                    ctx.request_repaint();
-                    return;
                 }
+                let _ = File::options()
+                    .write(true)
+                    .open(path)
+                    .and_then(|f| f.set_modified(SystemTime::now()));
+                ctx.request_repaint();
+                return;
             }
             if !generate || stop.load(Ordering::Relaxed) {
                 return;
@@ -210,7 +210,7 @@ fn load(path: &Path) -> Result<Vec<Frame>> {
         ensure!(frames.len() < FRAMES && data.len() >= 12);
         let time = f64::from_le_bytes(data[..8].try_into()?);
         let len = u32::from_le_bytes(data[8..12].try_into()?) as usize;
-        ensure!(time.is_finite() && len <= MAX_IMAGE && len >= 2 && data.len() >= 12 + len);
+        ensure!(time.is_finite() && (2..=MAX_IMAGE).contains(&len) && data.len() >= 12 + len);
         let image = &data[12..12 + len];
         ensure!(
             image[0] > 0

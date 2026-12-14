@@ -325,8 +325,7 @@ impl Rows {
                     paint_row(
                         ui.painter(),
                         rect,
-                        entry,
-                        cover.as_ref(),
+                        (entry, cover.as_ref()),
                         selected,
                         whole.hovered(),
                         false,
@@ -428,8 +427,7 @@ impl Rows {
             paint_row(
                 &painter,
                 rect,
-                entry,
-                cover.as_ref(),
+                (entry, cover.as_ref()),
                 active == Some(entry.id),
                 false,
                 true,
@@ -522,8 +520,7 @@ fn playlist_add_rect(rect: Rect) -> Rect {
 fn paint_row(
     painter: &Painter,
     rect: Rect,
-    entry: &Entry,
-    cover: Option<&TextureHandle>,
+    (entry, cover): (&Entry, Option<&TextureHandle>),
     active: bool,
     hovered: bool,
     floating: bool,

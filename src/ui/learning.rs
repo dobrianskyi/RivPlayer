@@ -91,8 +91,7 @@ impl Learning {
         &mut self,
         ui: &mut egui::Ui,
         player: &Player,
-        selected: Captions,
-        translated: Option<&[Cue]>,
+        (selected, translated): (Captions, Option<&[Cue]>),
         follow: bool,
         can_edit: bool,
         translator: Option<&Translator>,
@@ -158,8 +157,7 @@ impl Learning {
             for index in rows {
                 let action = row(
                     ui,
-                    index,
-                    &cues[index],
+                    (index, &cues[index]),
                     HEIGHT,
                     current == Some(index),
                     player.has_text_cues(selected),
@@ -318,8 +316,7 @@ fn condensed_playback_skips_long_gaps_and_keeps_short_pauses() {
 
 fn row(
     ui: &mut egui::Ui,
-    index: usize,
-    cue: &Cue,
+    (index, cue): (usize, &Cue),
     height: f32,
     active: bool,
     text: bool,

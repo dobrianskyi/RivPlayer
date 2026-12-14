@@ -3,7 +3,6 @@ use std::{collections::BTreeMap, fs, io, path::Path};
 use anyhow::{Context, Result};
 
 use super::{
-    library::Library,
     subtitle_translation::{Engine, Language},
     translation_checkpoint::publish,
 };
@@ -22,7 +21,7 @@ fn read(path: &Path) -> Result<Translations> {
 
 pub fn lookup(
     video: &Path,
-    db: &Library,
+    legacy: Option<String>,
     engine: Engine,
     target: Language,
     source: &str,
@@ -36,7 +35,7 @@ pub fn lookup(
         return Ok(Some(text.clone()));
     }
     // Old versions shared a cache without video IDs. Recover only exact matches on use.
-    let legacy = db.legacy_translation(engine, target, source)?;
+
     if let Some(text) = &legacy {
         save(video, engine, target, source, text)?;
     }
@@ -99,13 +98,13 @@ mod tests {
             video.with_added_extension("translations.json"),
             copy.with_added_extension("translations.json"),
         )?;
-        let db = Library::temporary()?;
+        let db = super::super::library::Library::temporary()?;
         assert_eq!(
-            lookup(&copy, &db, Engine::Mozilla, Language::Russian, "Hello")?.as_deref(),
+            lookup(&copy, None, Engine::Mozilla, Language::Russian, "Hello")?.as_deref(),
             Some("Привет")
         );
         assert_eq!(
-            lookup(&copy, &db, Engine::HyMt, Language::Russian, "Hello")?.as_deref(),
+            lookup(&copy, None, Engine::HyMt, Language::Russian, "Hello")?.as_deref(),
             Some("Здравствуйте")
         );
         assert_eq!(

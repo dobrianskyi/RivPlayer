@@ -20,45 +20,66 @@ pub struct Toggle {
 }
 
 // Look up an exported alternative even when it came from another library database.
-fn exported_translation(base: &Path, engine: Engine, cue: &CueKey) -> Option<String> {
-    let source_engine = Engine::from_path(base)?;
-    let name = base.file_stem()?.to_str()?;
-    let lower = name.to_ascii_lowercase();
-    let prefix = &name[..lower.rfind(source_engine.suffix())?];
-    let parent = base.parent()?;
-    let mut candidates: Vec<_> = std::fs::read_dir(parent)
-        .ok()?
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            let filename = path.file_stem()?.to_str()?.to_ascii_lowercase();
-            let suffix = filename.strip_prefix(&format!(
-                "{}{}",
-                prefix.to_ascii_lowercase(),
-                engine.suffix()
-            ))?;
-            let revision = if suffix.is_empty() {
-                1
-            } else {
-                suffix.strip_prefix('-')?.parse::<u32>().ok()?
+#[derive(Default)]
+pub(super) struct TrackCache(
+    HashMap<std::path::PathBuf, (std::time::SystemTime, Vec<rivplayer::engine::Cue>)>,
+);
+impl TrackCache {
+    pub(super) fn exported_translation(
+        &mut self,
+        base: &Path,
+        engine: Engine,
+        cue: &CueKey,
+    ) -> Option<String> {
+        let source_engine = Engine::from_path(base)?;
+        let name = base.file_stem()?.to_str()?;
+        let lower = name.to_ascii_lowercase();
+        let prefix = &name[..lower.rfind(source_engine.suffix())?];
+        let parent = base.parent()?;
+        let mut candidates: Vec<_> = std::fs::read_dir(parent)
+            .ok()?
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                let filename = path.file_stem()?.to_str()?.to_ascii_lowercase();
+                let suffix = filename.strip_prefix(&format!(
+                    "{}{}",
+                    prefix.to_ascii_lowercase(),
+                    engine.suffix()
+                ))?;
+                let revision = if suffix.is_empty() {
+                    1
+                } else {
+                    suffix.strip_prefix('-')?.parse::<u32>().ok()?
+                };
+                (path.extension()?.eq_ignore_ascii_case("srt")).then_some((revision, path))
+            })
+            .collect();
+        candidates.sort_unstable_by(|a, b| b.cmp(a));
+        let time = f64::from_bits(cue.start);
+        for (_, path) in candidates {
+            let Ok(stamp) = path.metadata().and_then(|m| m.modified()) else {
+                continue;
             };
-            (path.extension()?.eq_ignore_ascii_case("srt")).then_some((revision, path))
-        })
-        .collect();
-    candidates.sort_unstable_by(|a, b| b.cmp(a));
-    let time = f64::from_bits(cue.start);
-    for (_, path) in candidates {
-        let Ok(cues) = rivplayer::engine::read_sidecar(&path) else {
-            continue;
-        };
-        for line in cues.iter().filter(|c| (c.start - time).abs() <= 0.001) {
-            let (en, ru) = super::study::lines(&line.text);
-            if en == cue.english && !ru.is_empty() {
-                return Some(ru);
+            if self.0.get(&path).is_none_or(|(t, _)| *t != stamp) {
+                let Ok(cues) = rivplayer::engine::read_sidecar(&path) else {
+                    continue;
+                };
+                if self.0.len() >= 4 {
+                    self.0.clear();
+                }
+                self.0.insert(path.clone(), (stamp, cues));
+            }
+            let cues = &self.0[&path].1;
+            for line in cues.iter().filter(|c| (c.start - time).abs() <= 0.001) {
+                let (en, ru) = super::study::lines(&line.text);
+                if en == cue.english && !ru.is_empty() {
+                    return Some(ru);
+                }
             }
         }
+        None
     }
-    None
 }
 
 #[derive(Default)]
@@ -173,32 +194,19 @@ impl Variants {
             return Ok(());
         }
         let next = self.next_engine(&cue);
-        if let Some(text) =
-            super::translation_files::lookup(video, db, next, Language::Russian, &cue.key.english)?
-        {
-            self.selected.insert(cue.key, (next, text));
-        } else if let Some(text) = sidecar.and_then(|p| exported_translation(p, next, &cue.key)) {
-            super::translation_files::save(
-                video,
-                next,
-                Language::Russian,
-                &cue.key.english,
-                &text,
-            )?;
-            self.selected.insert(cue.key, (next, text));
-        } else if !super::components::LOCAL.translates(next) {
-            self.selected.remove(&cue.key);
-        } else {
-            self.translator.request_with(
-                ctx,
-                video,
-                cue.key.english.clone(),
-                Surface::Video,
-                Language::Russian,
-                next,
-            );
-            self.pending = Some((cue.key, next));
-        }
+        self.translator.start(
+            ctx,
+            video,
+            db,
+            Surface::Video,
+            super::subtitle_translation::Prompt {
+                source: cue.key.english.clone(),
+                engine: next,
+                target: Language::Russian,
+            },
+            sidecar.map(|p| (p.into(), cue.key.clone())),
+        );
+        self.pending = Some((cue.key, next));
         Ok(())
     }
 
@@ -229,6 +237,15 @@ impl Variants {
 mod tests {
     use super::*;
 
+    fn wait(variants: &mut Variants, ctx: &egui::Context) -> Result<()> {
+        let start = std::time::Instant::now();
+        while variants.pending.is_some() {
+            assert!(start.elapsed().as_secs() < 5);
+            variants.poll(ctx)?;
+            std::thread::yield_now();
+        }
+        Ok(())
+    }
     fn cue(start: f64) -> Toggle {
         Toggle {
             key: CueKey {
@@ -256,6 +273,7 @@ mod tests {
         let mut variants = Variants::default();
         for next in [Some(cue(5.).key), None] {
             variants.toggle(&ctx, &video, &db, cue(1.), None)?;
+            wait(&mut variants, &ctx)?;
             variants.retain_current_cue(Some(&cue(1.).key));
             assert_eq!(variants.selected(&cue(1.).key), Some("Один."));
             variants.retain_current_cue(next.as_ref());
@@ -298,13 +316,16 @@ mod tests {
         let mut variants = Variants::default();
         let ctx = egui::Context::default();
         variants.toggle(&ctx, &video, &db, cue(1.), Some(&base))?;
+        wait(&mut variants, &ctx)?;
         assert_eq!(variants.button(&cue(1.)).0, "Hy-MT");
         assert_eq!(variants.selected(&cue(1.).key), Some("Один."));
         assert_eq!(variants.selected(&cue(5.).key), None);
         variants.toggle(&ctx, &video, &db, cue(1.), Some(&base))?;
+        wait(&mut variants, &ctx)?;
         assert_eq!(variants.button(&cue(1.)).0, "Mozilla");
         assert_eq!(variants.selected(&cue(1.).key), None);
         variants.toggle(&ctx, &video, &db, cue(1.), None)?;
+        wait(&mut variants, &ctx)?;
         assert_eq!(variants.selected(&cue(1.).key), Some("Один."));
         assert!(variants.pending.is_none());
         Ok(())

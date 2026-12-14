@@ -70,8 +70,13 @@ pub fn shared() -> std::sync::MutexGuard<'static, Connection> {
 
 /// Every row of a query as owned strings, kept for the whole run.
 pub fn rows<const N: usize>(sql: &str) -> Vec<[&'static str; N]> {
+    interned_rows(&mut Default::default(), sql)
+}
+pub fn interned_rows<const N: usize>(
+    intern: &mut std::collections::HashSet<&'static str>,
+    sql: &str,
+) -> Vec<[&'static str; N]> {
     let db = shared();
-    let mut intern = std::collections::HashSet::<&'static str>::new();
     let mut stmt = db.prepare(sql).expect("dictionary query");
     stmt.query_map([], |row| {
         let mut fields = [""; N];

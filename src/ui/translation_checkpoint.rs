@@ -15,7 +15,8 @@ pub struct Checkpoint {
     directory: PathBuf,
     manifest: PathBuf,
     partial: PathBuf,
-    bytes: String,
+    file: File,
+    len: u64,
     // Serialize selection, resumption and final publication across player instances.
     _lock: File,
 }
@@ -70,10 +71,20 @@ impl Checkpoint {
                 publish(&manifest, &source)?;
             }
             let mut completed = Vec::new();
-            let mut bytes = String::new();
+            let mut len = 0;
             if partial.try_exists()? {
-                completed = read_sidecar(&partial)?;
-                bytes = fs::read_to_string(&partial)?;
+                // A torn final block can parse as a valid but truncated subtitle.
+                let bytes = fs::read(&partial)?;
+                len = bytes
+                    .windows(2)
+                    .rposition(|w| w == b"\n\n")
+                    .map_or(0, |i| i + 2) as u64;
+                if len != bytes.len() as u64 {
+                    File::options().write(true).open(&partial)?.set_len(len)?;
+                }
+                if len > 0 {
+                    completed = read_sidecar(&partial)?;
+                }
                 ensure!(
                     completed.len() <= cues.len(),
                     "Invalid translation checkpoint"
@@ -89,13 +100,16 @@ impl Checkpoint {
                     saved.end = original.end;
                 }
             }
+            let file = File::options().create(true).append(true).open(&partial)?;
+            File::open(&directory)?.sync_all()?;
             return Ok((
                 Self {
                     engine,
                     directory,
                     manifest,
                     partial,
-                    bytes,
+                    file,
+                    len,
                     _lock: lock,
                 },
                 completed,
@@ -105,23 +119,36 @@ impl Checkpoint {
     }
 
     pub fn append(&mut self, index: usize, cue: &Cue) -> Result<()> {
-        let old_len = self.bytes.len();
-        self.bytes
-            .push_str(&srt_block(index, cue.start, cue.end, &cue.text));
-        let result = (|| {
-            ensure!(
-                self.bytes.len() <= 8 * 1024 * 1024,
-                "Translation exceeds the 8 MiB subtitle limit"
-            );
-            publish(&self.partial, self.bytes.as_bytes())
-        })();
-        if result.is_err() {
-            self.bytes.truncate(old_len);
+        let block = srt_block(index, cue.start, cue.end, &cue.text);
+        let len = self.len + block.len() as u64;
+        ensure!(
+            len <= 8 * 1024 * 1024,
+            "Translation exceeds the 8 MiB subtitle limit"
+        );
+        let result = self
+            .file
+            .write_all(block.as_bytes())
+            .and_then(|_| self.file.flush())
+            .and_then(|_| {
+                if (index + 1).is_multiple_of(32) {
+                    self.sync()
+                } else {
+                    Ok(())
+                }
+            });
+        if let Err(error) = result {
+            self.file.set_len(self.len)?;
+            return Err(error.into());
         }
-        result
+        self.len = len;
+        Ok(())
+    }
+    pub fn sync(&self) -> std::io::Result<()> {
+        self.file.sync_all()
     }
 
     pub fn finish(&self, video: &Path) -> Result<PathBuf> {
+        self.sync()?;
         // Link the already synced SRT without overwriting any previous export.
         for revision in 1.. {
             let suffix = if revision == 1 {
@@ -137,7 +164,7 @@ impl Checkpoint {
                 Err(_) => {
                     let parent = self.directory.parent().unwrap();
                     let mut temp = NamedTempFile::new_in(parent)?;
-                    temp.write_all(self.bytes.as_bytes())?;
+                    std::io::copy(&mut File::open(&self.partial)?, &mut temp)?;
                     temp.as_file().sync_all()?;
                     match temp.persist_noclobber(&output) {
                         Ok(_) => {}
@@ -190,6 +217,10 @@ mod tests {
         assert!(restored.is_empty());
         checkpoint.append(0, &translated)?;
         assert!(Checkpoint::open(&video, &cues, Engine::HyMt).is_err());
+        File::options()
+            .append(true)
+            .open(&checkpoint.partial)?
+            .write_all(b"2\n00:00:02,500 --> 00:00:04,000\nTw")?;
         drop(checkpoint);
         let mut changed = cues.clone();
         changed[1].text = "Three.".into();

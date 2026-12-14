@@ -26,15 +26,19 @@ struct Dictionary {
 /// file order, explicit forms, and IPA with Russian readings per word and,
 /// where the dictionary has it, per part of speech.
 static DICTIONARY: LazyLock<Dictionary> = LazyLock::new(|| {
-    use super::dictionary::rows;
+    use super::dictionary::interned_rows;
+    let mut pool = Default::default();
     let mut entries = HashMap::<_, Vec<_>>::new();
-    for [word, pos, translation] in rows("SELECT word,pos,meaning FROM senses ORDER BY id") {
+    for [word, pos, translation] in
+        interned_rows(&mut pool, "SELECT word,pos,meaning FROM senses ORDER BY id")
+    {
         entries
             .entry(word)
             .or_default()
             .push(SenseEntry { pos, translation });
     }
-    for [word, pos, translation] in rows(
+    for [word, pos, translation] in interned_rows(
+        &mut pool,
         "SELECT word,pos,meaning FROM glosses WHERE pos NOT IN ('artifact','proper noun') ORDER BY id",
     ) {
         let senses = entries.entry(word).or_default();
@@ -42,16 +46,18 @@ static DICTIONARY: LazyLock<Dictionary> = LazyLock::new(|| {
             senses.insert(0, SenseEntry { pos, translation });
         }
     }
-    let forms = rows("SELECT form,lemma FROM forms")
+    let forms = interned_rows(&mut pool, "SELECT form,lemma FROM forms")
         .into_iter()
         .map(|[form, lemma]| (form, lemma))
         .collect();
-    let readings: HashMap<_, _> = rows("SELECT word,ipa,ru FROM pronunciation")
+    let readings: HashMap<_, _> = interned_rows(&mut pool, "SELECT word,ipa,ru FROM pronunciation")
         .into_iter()
         .map(|[word, ipa, russian]| (word, Reading { ipa, russian }))
         .collect();
     let mut ipa = HashMap::new();
-    for [word, pos, sense_ipa] in rows("SELECT word,pos,ipa FROM senses WHERE ipa<>''") {
+    for [word, pos, sense_ipa] in
+        interned_rows(&mut pool, "SELECT word,pos,ipa FROM senses WHERE ipa<>''")
+    {
         // The Russian reading belongs to one IPA; another one (a noun stressed
         // differently) is shown without it.
         let russian = readings
@@ -502,6 +508,18 @@ pub enum Action {
     Save(String, String, String),
 }
 
+pub struct DisplayOptions<'a> {
+    pub dual: bool,
+    pub colors: bool,
+    pub frequency_colors: bool,
+    pub show_frequency_legend: bool,
+    pub looping: bool,
+    pub has_a: bool,
+    pub has_b: bool,
+    pub playing: bool,
+    pub rate: f64,
+    pub variant: Option<(&'a str, Option<super::subtitle_translation::Engine>)>,
+}
 pub fn paint(
     cache: &mut CaptionWords,
     ui: &egui::Ui,
@@ -509,17 +527,20 @@ pub fn paint(
     bottom: f32,
     size: f32,
     text: &str,
-    dual: bool,
-    colors: bool,
-    frequency_colors: bool,
-    show_frequency_legend: bool,
-    looping: bool,
-    has_a: bool,
-    has_b: bool,
-    playing: bool,
-    rate: f64,
-    variant: Option<(&str, Option<super::subtitle_translation::Engine>)>,
+    options: DisplayOptions<'_>,
 ) -> Option<Action> {
+    let DisplayOptions {
+        dual,
+        colors,
+        frequency_colors,
+        show_frequency_legend,
+        looping,
+        has_a,
+        has_b,
+        playing,
+        rate,
+        variant,
+    } = options;
     let (english, russian) = lines(text);
     let mut action = None;
     let width = (rect.width() - 16.0).max(1.0);
@@ -591,14 +612,14 @@ pub fn paint(
                     ui.scope_id().with(("study-word", offset, first)),
                     Sense::click(),
                 );
-                if let (Some(lemma), Some(entries)) = (token.lemma, senses) {
-                    if response.secondary_clicked() {
-                        action = Some(Action::Save(
-                            lemma.into(),
-                            entries[token.sense].translation.into(),
-                            english.clone(),
-                        ));
-                    }
+                if let (Some(lemma), Some(entries)) = (token.lemma, senses)
+                    && response.secondary_clicked()
+                {
+                    action = Some(Action::Save(
+                        lemma.into(),
+                        entries[token.sense].translation.into(),
+                        english.clone(),
+                    ));
                 }
                 if response.hovered() {
                     egui::Tooltip::for_widget(&response).show(|ui| {
@@ -955,4 +976,15 @@ mod tests {
         );
         assert!(tokens("Xqzzt")[0].lemma.is_none());
     }
+}
+
+#[test]
+fn bilingual_names() {
+    assert_eq!(
+        lines("Our new CEO from New York.\nЭто CEO из New York."),
+        (
+            "Our new CEO from New York.".into(),
+            "Это CEO из New York.".into()
+        )
+    );
 }
