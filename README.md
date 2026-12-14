@@ -27,8 +27,6 @@ Download [install-rivplayer.sh](https://github.com/dobrianskyi/RivPlayer/release
 
 You can combine options, for example `bash install-rivplayer.sh --model english --model hy-mt`. The standard installation downloads about 111 MiB. The complete set downloads about 6.4 GiB. Downloads come from RivPlayer’s GitHub Releases. Run the same command again after a connection drop to resume. Compatible installed packages are skipped on update.
 
-The local regression fixture `tests/fixtures/av1-opus.mkv` is synthetic, generated with FFmpeg using `-f lavfi -i testsrc2=s=96x64:r=30:d=3 -f lavfi -i sine=d=3:r=48000 -ac 2 -c:a libopus -b:a 32k -c:v libsvtav1 -preset 10 -g 60 -crf 50`. It exercises AV1 backpressure and Opus trimming without network downloads.
-
 ### Language learning in the player
 
 **Bilingual subtitles and replay controls.** The Russian translation follows the English line. The toolbar lets you replay a phrase, mark an A–B passage and adjust playback speed.
@@ -104,7 +102,7 @@ RivPlayer uses the system's OpenGL and ALSA libraries for graphics and sound, wi
 
 ## Build from source
 
-Building requires Rust 1.95 or newer, a system linker, pkg-config, and ALSA development headers. On x86-64, install NASM for the default AV1 decoder.
+Building requires Rust 1.95 or newer, a system linker, pkg-config, and ALSA development headers. On x86-64, install NASM for the default AV1 decoder. Dependencies come from crates.io; the three patched or pinned crates are in [`vendor/`](vendor).
 
 ```sh
 cargo build --release --locked
@@ -115,8 +113,10 @@ The default build enables rav1d’s SIMD kernels for software AV1 decoding. To b
 
 - `--software` forces software decoding.
 - `--vaapi` requires hardware decoding. In automatic mode, playback falls back to software if VA-API fails.
+- `--verbose` adds decoder and seek details to the application log.
 - `--no-default-features` is a Cargo build option that excludes VA-API.
 
+The log is printed to the terminal and saved to `$XDG_STATE_HOME/rivplayer/rivplayer.log` (`~/.local/state/rivplayer/rivplayer.log` by default). Set `RIVPLAYER_LOG` to `error`, `warn`, `info`, `debug` or `off` to choose the level.
 ### Build the Arch Linux package
 
 ```sh
@@ -143,7 +143,7 @@ Packages go to `dist/arch/`. The default `--player` mode builds only the player.
 - **Settings → Display** selects Automatic, CPU, VA-API or Energy saving. Automatic considers codec, resolution, available CPU parallelism and direct rendering support. It favors software for 1080p AV1 on multicore machines. Energy saving prefers integrated graphics. Select a render node to override automatic device selection. Clear **Use DMA-BUF when available** to force conventional uploads. To keep hardware rendering with software decoding, leave **General → Hardware acceleration** on and select **CPU** under Display.
 - Seek previews are generated in a background thread and cached. Play and pause display a short overlay. Pausing stops the playback clock and releases queued samples. Resuming synchronizes video and audio to the saved position.
 - KDE media keys and the media widget use MPRIS for play, pause, seeking, and playlist navigation.
-- If the audio output fails, RivPlayer retries the connection up to three times from the current position. Audio failures and reconnection attempts are written to the application log.
+- If the audio output fails, RivPlayer retries the connection up to three times from the current position. Audio failures and reconnection attempts are written to the application log (`~/.local/state/rivplayer/rivplayer.log`).
 - Local file drops work on X11 and native Wayland. Use `RIVPLAYER_WAYLAND=0` for X11 or `RIVPLAYER_WAYLAND=1` for Wayland.
 
 History, playlists, favorites, and settings live in `$XDG_DATA_HOME/rivplayer/library.sqlite3`, with `~/.local/share/rivplayer/library.sqlite3` as the default. When upgrading from RVideoPlayer, RivPlayer automatically opens the existing database in the `rvideoplayer` directory if a new database has yet to be created.
@@ -163,56 +163,6 @@ History, playlists, favorites, and settings live in `$XDG_DATA_HOME/rivplayer/li
 - **Voice Boost** in the **Audio** menu emphasizes an active center channel on surround tracks or boosts the speech range in the stereo center. Toggle it during playback.
 - Playback settings are saved locally. Subtitle and audio tracks, playback position, A–B points, and overlay positions can be restored per file.
 
-## Tested containers and codecs
-
-This table lists combinations exercised with actual media files. Support for a container depends on the codecs inside it.
-
-| Container | Tested combinations |
-| --- | --- |
-| MP4 / M4A, including fragmented MP4 | H.264/AAC-LC, H.265 Main 10/AAC-LC, AV1/Opus, ALAC in M4A, and standalone AC-3 and E-AC-3 tracks in fMP4 |
-| MKV / WebM | H.264 and VP8/DTS Core 5.1 in MKV, VP8/Vorbis, VP9/Opus, and AV1 in WebM |
-| MOV | H.264, PCM, 24-bit ALAC, and six-channel ALAC |
-| AVI | MPEG-4 Part 2 with MP3 or AC-3 |
-| MPEG-TS / M2TS | H.264/AAC-LC and MPEG-2/MP2 |
-| MPEG-1 System | MPEG-1/MP2 |
-| MPEG-PS / VOB | MPEG-2/MP2 and MPEG-2/AC-3 |
-| M4V | Variable-frame-rate H.264 |
-| FLV | H.264/AAC-LC |
-| Ogg / OGV | Theora/Vorbis |
-| 3GP | H.264/AAC-LC |
-| Standalone audio files | MP3, FLAC, AC-3, and E-AC-3 |
-
-### Current limitations
-
-RivPlayer targets local media without DRM. DTS-HD, TrueHD, WMA, WMV, VC-1, Sorenson Spark, embedded PGS/VobSub, and ASS/SSA styling and animation are outside the current support matrix. Seek thumbnails require a known duration. In unindexed MPEG-PS and FLV files, RivPlayer scans compressed packets for a keyframe and may need to decode from the start if it cannot find one.
-
-For damaged MPEG-2, the decoder can use a reference frame to conceal an error. It can also skip a truncated AC-3 packet at the end of a file. The test suite exercises these paths with `TITLE01-ANGLE1.VOB`. Some Chromium samples have a green edge in the decoded chroma data. The repository documents the [sample sources](https://chromium.googlesource.com/chromium/src/%2Bshow/35bdfd670af4dff0df5aa6f27c5781affbc84070/media/test/data/README.md).
-
-## Architecture
-
-The [source layer](src/source.rs) gives the [playback engine](src/engine) random access to media or hands it a demuxer for split video and audio sources. The engine handles demuxing, decoding, seeking, synchronization, audio, and frame queues. The [UI](src/ui) displays frames and converts YUV to RGB in OpenGL.
-
-The engine uses [OxideAV](https://github.com/OxideAV/oxideav-workspace), [rav1d](https://github.com/memorysafety/rav1d), [Symphonia](https://github.com/pdeljanov/Symphonia), and a [vendored VA-API adapter with presentation leases](vendor/oxideav-vaapi/RIVPLAYER.md). The decoded video queue has a 48 MiB budget per decoding session, with room for one larger frame when the queue is empty. The CPU plane pool retains at most 32 MiB. On compatible EGL drivers, VA-API surfaces are exported as DMA-BUF layers and sampled directly by OpenGL. The decoder cannot overwrite a surface still being displayed. Unsupported layouts, incompatible GPUs or import failures revert to ordinary texture uploads. Ten-bit P010 frames keep their native plane layout. Vulkan Video and a YouTube client are future work.
-
-## Test with media files
-
-```sh
-./target/release/rivplayer --check --software video.mp4
-./target/release/rivplayer --check --vaapi --seek 1.5 video.mp4
-./scripts/check-media.sh
-./scripts/check-media.sh --vaapi
-./scripts/check-containers.sh
-./scripts/check-codecs.sh
-```
-
-`--check` uses the same demuxers and decoders as the app and prints decoded frame and audio sample counts, presentation timestamps, and a luma checksum. The container suite tests variable frame rates, seeking, alternative tracks, subtitles, pause and resume, and malformed media. It also exercises subtitle navigation and A–B loops at different playback speeds using an isolated ALSA device. Samples come from [Chromium](https://chromium.googlesource.com/chromium/src/+/24db33777572825c8dc4e1fa37ece2affaa7636d/media/test/data/), the [Chromium archive](https://android.googlesource.com/platform/external/chromium_org/+/21a33e9/media/test/data/), and [kodewright/dummy-data](https://github.com/kodewright/dummy-data/tree/ab8818629d31995c4de5b10460609b5c8d7baa94/videos).
-
-The codec suite checks timestamps and PCM after seeks, audio/video synchronization, damaged VOB playback, DTS Core against reference PCM, and bitmap subtitles. It uses public samples from the [FFmpeg sample archive](https://samples.ffmpeg.org/), the [FATE suite](https://fate-suite.ffmpeg.org/), and [libbitsub-core](https://github.com/altqx/libbitsub/tree/73c7e795808c35f4e63965e5351228d7437627f6/crates/core/src/testfiles).
-
-Dependency licenses and source links are in the [third-party notices](docs/THIRD-PARTY-NOTICES.txt).
-
-The local regression fixture `tests/fixtures/av1-opus.mkv` is synthetic, generated with FFmpeg using `-f lavfi -i testsrc2=s=96x64:r=30:d=3 -f lavfi -i sine=d=3:r=48000 -ac 2 -c:a libopus -b:a 32k -c:v libsvtav1 -preset 10 -g 60 -crf 50`. It exercises AV1 backpressure and Opus trimming without network downloads.
-
 ### Language learning
 
 Open **Language learning** beside **CC** to enable study captions. With a text
@@ -221,7 +171,7 @@ using the Mozilla pack. Its English–Russian models and JavaScript runtime run 
 translates the entire track with the optional Hy-MT3 pack instead.
 
 Each engine saves its own file beside the video (`video.mozilla.en-ru.srt` or
-`video.hy-mt.en-ru.srt`). Progress is saved after every cue. To resume after
+`video.hy-mt.en-ru.srt`). Progress is saved as each cue is translated. To resume after
 restarting, choose the same source and engine. English appears above Russian
 and long lines wrap to the available width. Both bilingual display and grammar
 underlines are enabled by default. **Keep playback controls visible** is also
@@ -263,3 +213,58 @@ each video. Select **Analyze all subtitles** for counts and percentages across
 the English text of the selected track. Repeated words count each time.
 The suggested learner level is a vocabulary-only heuristic based on the smallest
 frequency range covering 95% of occurrences, with a minimum sample of 50 words.
+
+## Tested containers and codecs
+
+This table lists combinations exercised with actual media files. Support for a container depends on the codecs inside it.
+
+| Container | Tested combinations |
+| --- | --- |
+| MP4 / M4A, including fragmented MP4 | H.264/AAC-LC, H.265 Main 10/AAC-LC, AV1/Opus, ALAC in M4A, and standalone AC-3 and E-AC-3 tracks in fMP4 |
+| MKV / WebM | H.264 and VP8/DTS Core 5.1 in MKV, VP8/Vorbis, VP9/Opus, and AV1 in WebM |
+| MOV | H.264, PCM, 24-bit ALAC, and six-channel ALAC |
+| AVI | MPEG-4 Part 2 with MP3 or AC-3 |
+| MPEG-TS / M2TS | H.264/AAC-LC and MPEG-2/MP2 |
+| MPEG-1 System | MPEG-1/MP2 |
+| MPEG-PS / VOB | MPEG-2/MP2 and MPEG-2/AC-3 |
+| M4V | Variable-frame-rate H.264 |
+| FLV | H.264/AAC-LC |
+| Ogg / OGV | Theora/Vorbis |
+| 3GP | H.264/AAC-LC |
+| Standalone audio files | MP3, FLAC, AC-3, and E-AC-3 |
+
+### Current limitations
+
+RivPlayer targets local media without DRM. DTS-HD, TrueHD, WMA, WMV, VC-1, Sorenson Spark, embedded PGS/VobSub, and ASS/SSA styling and animation are outside the current support matrix. Seek thumbnails require a known duration. In unindexed MPEG-PS and FLV files, RivPlayer scans compressed packets for a keyframe and may need to decode from the start if it cannot find one.
+
+For damaged MPEG-2, the decoder can use a reference frame to conceal an error. It can also skip a truncated AC-3 packet at the end of a file. The test suite exercises these paths with `TITLE01-ANGLE1.VOB`. Some Chromium samples have a green edge in the decoded chroma data. The repository documents the [sample sources](https://chromium.googlesource.com/chromium/src/%2Bshow/35bdfd670af4dff0df5aa6f27c5781affbc84070/media/test/data/README.md).
+
+## Architecture
+
+The [source layer](src/source.rs) gives the [playback engine](src/engine) random access to media. The engine handles demuxing, decoding, seeking, synchronization, audio, and frame queues. The [UI](src/ui) displays frames and converts YUV to RGB in OpenGL. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) describes the modules, threads, files written beside a video, logging and vendored crates.
+
+The engine uses [OxideAV](https://github.com/OxideAV/oxideav-workspace), [rav1d](https://github.com/memorysafety/rav1d), [Symphonia](https://github.com/pdeljanov/Symphonia), and a [vendored VA-API adapter with presentation leases](vendor/oxideav-vaapi/RIVPLAYER.md). The decoded video queue has a 48 MiB budget per decoding session, with room for one larger frame when the queue is empty. The CPU plane pool retains at most 32 MiB. On compatible EGL drivers, VA-API surfaces are exported as DMA-BUF layers and sampled directly by OpenGL, including cropped H.264 and H.265 pictures. The decoder cannot overwrite a surface still being displayed. Unsupported layouts, incompatible GPUs or import failures revert to ordinary texture uploads. Ten-bit P010 frames keep their native plane layout. Audio is resampled to the device rate with a windowed sinc filter. Vulkan Video and a YouTube client are future work.
+
+## Test
+
+```sh
+cargo test --locked
+```
+
+The default tests need no network, display or sound card. They decode small synthetic files in `tests/fixtures/`: H.264/AAC in MP4, an MKV with an embedded subtitle track and its SRT (rebuild them with `scripts/generate-fixtures.sh`), and `av1-opus.mkv`, generated with FFmpeg using `-f lavfi -i testsrc2=s=96x64:r=30:d=3 -f lavfi -i sine=d=3:r=48000 -ac 2 -c:a libopus -b:a 32k -c:v libsvtav1 -preset 10 -g 60 -crf 50`, which exercises AV1 backpressure and Opus trimming. GitHub Actions runs rustfmt, Clippy, the tests, ShellCheck and builds with and without VA-API on every push.
+
+### Test with media files
+```sh
+./target/release/rivplayer --check --software video.mp4
+./target/release/rivplayer --check --vaapi --seek 1.5 video.mp4
+./scripts/check-media.sh
+./scripts/check-media.sh --vaapi
+./scripts/check-containers.sh
+./scripts/check-codecs.sh
+```
+
+`--check` uses the same demuxers and decoders as the app and prints decoded frame and audio sample counts, presentation timestamps, and a luma checksum. The container suite tests variable frame rates, seeking, alternative tracks, subtitles, pause and resume, and malformed media. It also exercises subtitle navigation and A–B loops at different playback speeds using an isolated ALSA device. Samples come from [Chromium](https://chromium.googlesource.com/chromium/src/+/24db33777572825c8dc4e1fa37ece2affaa7636d/media/test/data/), the [Chromium archive](https://android.googlesource.com/platform/external/chromium_org/+/21a33e9/media/test/data/), and [kodewright/dummy-data](https://github.com/kodewright/dummy-data/tree/ab8818629d31995c4de5b10460609b5c8d7baa94/videos).
+
+The codec suite checks timestamps and PCM after seeks, audio/video synchronization, damaged VOB playback, DTS Core against reference PCM, and bitmap subtitles. It uses public samples from the [FFmpeg sample archive](https://samples.ffmpeg.org/), the [FATE suite](https://fate-suite.ffmpeg.org/), and [libbitsub-core](https://github.com/altqx/libbitsub/tree/73c7e795808c35f4e63965e5351228d7437627f6/crates/core/src/testfiles).
+
+Dependency licenses and source links are in the [third-party notices](docs/THIRD-PARTY-NOTICES.txt), generated from `Cargo.lock` by `scripts/notices.py`.
