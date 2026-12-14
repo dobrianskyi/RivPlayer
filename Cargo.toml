@@ -24,7 +24,8 @@ libbitsub-core = "1.13.2"
 opus-decoder = "0.1.1"
 oxideav-ac3 = "0.0.12"
 # Contains the upstream fix for DTS Core gain and scale-factor codebooks.
-oxideav-dts = { git = "https://github.com/OxideAV/oxideav-dts.git", rev = "08ba76f53a02f054a656024a8a3e7b9c7cf498f7" }
+# https://github.com/OxideAV/oxideav-dts.git commit 08ba76f53a02f054a656024a8a3e7b9c7cf498f7
+oxideav-dts = { path = "vendor/oxideav-dts" }
 oxideav-avi = "0.0.11"
 oxideav-flv = "0.0.6"
 oxideav-mpegts = "0.0.4"
@@ -61,7 +62,8 @@ async-channel = "2"
 
 [patch.crates-io]
 # Backports positioned Wayland file drops to the Winit 0.30 API used by eframe.
-winit = { git = "https://github.com/storytold/winit.git", rev = "2732964c88457e3e4b796ac6b15ef7fb332a6aad" }
+# https://github.com/storytold/winit.git commit 2732964c88457e3e4b796ac6b15ef7fb332a6aad
+winit = { path = "vendor/winit" }
 
 [profile.dev.package."*"]
 opt-level = 2

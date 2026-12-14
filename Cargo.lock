@@ -2177,7 +2177,6 @@ dependencies = [
 [[package]]
 name = "oxideav-dts"
 version = "0.0.3"
-source = "git+https://github.com/OxideAV/oxideav-dts.git?rev=08ba76f53a02f054a656024a8a3e7b9c7cf498f7#08ba76f53a02f054a656024a8a3e7b9c7cf498f7"
 dependencies = [
  "oxideav-core",
 ]
@@ -4184,7 +4183,6 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "winit"
 version = "0.30.13"
-source = "git+https://github.com/storytold/winit.git?rev=2732964c88457e3e4b796ac6b15ef7fb332a6aad#2732964c88457e3e4b796ac6b15ef7fb332a6aad"
 dependencies = [
  "ahash",
  "android-activity",
