@@ -266,6 +266,7 @@ struct CaptionRequest {
 }
 
 struct LibraryStartup {
+    mode: DecodeMode,
     path: Option<PathBuf>,
     position: Option<f64>,
     retry_at: Instant,
@@ -283,6 +284,9 @@ struct WheelSeek {
 }
 
 struct App {
+    show_stats: bool,
+    decoder: library::DecoderSettings,
+    nodes: Vec<u16>,
     player: Player,
     media_controls: mpris::MediaControls,
     mpris_seeked: bool,
@@ -419,6 +423,7 @@ impl App {
                 Err(err) => return Err(err),
             };
         let mut player = Player::new(move || ctx.request_repaint(), options.mode);
+        let decoder = sidebar.db.decoder()?;
         player.restore_volume(playback.volume, playback.muted);
         player.set_rate(playback.rate);
         player.set_voice_boost(playback.voice);
@@ -432,6 +437,9 @@ impl App {
             playback,
             saved_playback: playback,
             hardware_acceleration,
+            show_stats: false,
+            decoder,
+            nodes: rivplayer::engine::render_nodes(),
             software_rendering,
             selected_caption: Captions::Off,
             requested_caption: None,
@@ -467,6 +475,7 @@ impl App {
             last_video_click: None,
             sidebar,
             library_startup: Some(LibraryStartup {
+                mode: options.mode,
                 path,
                 position: position_explicit.then_some(options.position),
                 retry_at: Instant::now() + LIBRARY_RETRY,
@@ -490,10 +499,24 @@ impl App {
         Ok(app)
     }
 
+    fn apply_decoder(&mut self) {
+        let gl = self.renderer.lock().unwrap();
+        self.player.configure_decoder(
+            self.decoder.mode,
+            self.decoder.node,
+            self.decoder.direct && gl.direct(),
+            gl.render_node(),
+        );
+    }
+
     fn restore_initial_media(&mut self, ctx: &egui::Context) {
         let Some(startup) = self.library_startup.take() else {
             return;
         };
+        if startup.mode != DecodeMode::Auto {
+            self.decoder.mode = startup.mode;
+        }
+        self.apply_decoder();
         if let Some(path) = startup.path {
             self.open(ctx, path, startup.position, None, false);
         } else {
@@ -533,6 +556,10 @@ impl App {
         match Self::load_library(ctx) {
             Ok((sidebar, mouse, playback, hardware_acceleration)) => {
                 self.sidebar = sidebar;
+                match self.sidebar.db.decoder() {
+                    Ok(settings) => self.decoder = settings,
+                    Err(err) => self.sidebar.error = Some(err.to_string()),
+                }
                 self.mouse = mouse;
                 self.player.restore_volume(playback.volume, playback.muted);
                 self.player.set_rate(playback.rate);
@@ -1041,6 +1068,11 @@ impl App {
         }
         let position = self.player.position();
         let cues = self.player.cues(self.selected_caption);
+        let start = self
+            .player
+            .cue_start(self.selected_caption, position)
+            .min(cues.len());
+        let cues = &cues[start.saturating_sub(1)..];
         match learning::condensed_position(cues, position) {
             Some(CondensedPosition::PlayUntil(end)) => {
                 let rate = self.player.rate();
@@ -1316,6 +1348,7 @@ impl App {
                 .and_then(|picture| preview::thumbnail(picture))
                 .filter(preview::has_detail)
                 .map(|image| preview::encode(&image))
+                .or_else(|| self.storyboard.as_mut()?.cover())
         } else {
             None
         };
@@ -1636,6 +1669,7 @@ impl App {
         let clock_size = self.playback.time.clock_size;
         let translation_enabled = self.playback.translation_enabled;
         let mut hardware_acceleration = self.hardware_acceleration;
+        let prior_decoder = self.decoder;
         if dialogs::show(
             dialog,
             ctx,
@@ -1648,12 +1682,20 @@ impl App {
                 clock_size: &mut self.playback.time.clock_size,
                 translation_enabled: &mut self.playback.translation_enabled,
                 network_previews: &mut self.playback.network_previews,
+                decoder: &mut self.decoder,
+                nodes: &self.nodes,
                 hardware_acceleration: &mut hardware_acceleration,
                 software_rendering: self.software_rendering,
                 clock: &mut self.clock,
             },
         ) {
             self.video_dialog = None;
+        }
+        if prior_decoder != self.decoder {
+            if let Err(err) = self.sidebar.db.save_decoder(self.decoder) {
+                self.sidebar.error = Some(err.to_string());
+            }
+            self.apply_decoder();
         }
         if self.mouse != prior
             && let Err(err) = self.sidebar.db.save_mouse_settings(self.mouse)
@@ -1747,6 +1789,9 @@ impl App {
         }
         if pressed(Key::M) {
             self.player.toggle_mute();
+        }
+        if shortcut(Key::I, egui::Modifiers::NONE) {
+            self.show_stats = !self.show_stats;
         }
         if pressed(Key::C) {
             self.learning_action(ctx, Learn::Visible);
@@ -1883,9 +1928,15 @@ impl App {
             let until = cues.partition_point(|cue| cue.start <= time);
             let mut active = Vec::new();
             let mut toggle_line = 0;
+            let from = if job.is_none() {
+                self.player.cue_start(self.player.captions, time).min(until)
+            } else {
+                0
+            };
             for (index, cue) in cues[..until]
                 .iter()
                 .enumerate()
+                .skip(from)
                 .filter(|(_, cue)| cue.end > time)
             {
                 let (english, russian) = study::lines(&cue.text);
@@ -3358,6 +3409,11 @@ impl eframe::App for App {
         if self.drag.is_some() || self.wheel_seek.is_some() {
             self.player.set_forward_skip(None);
         }
+        if std::mem::take(&mut self.renderer.lock().unwrap().retry_upload) {
+            self.picture = None;
+            self.player
+                .configure_decoder(self.decoder.mode, self.decoder.node, false, None);
+        }
         if let Some(picture) = self.player.tick() {
             self.picture = Some(Arc::new(picture.picture));
             self.serial = self.serial.wrapping_add(1);
@@ -3581,6 +3637,29 @@ impl eframe::App for App {
             );
         }
 
+        if self.show_stats && self.player.has_source() {
+            let mut text = self.player.diagnostics();
+            if let Some(node) = self.player.info.as_ref().and_then(|i| i.device) {
+                #[cfg(feature = "vaapi")]
+                let direct = self.picture.as_ref().is_some_and(|p| p.dma.is_some());
+                #[cfg(not(feature = "vaapi"))]
+                let direct = false;
+                text.push_str(&format!(
+                    "\nGPU     renderD{node}  {}",
+                    if direct { "DMA-BUF" } else { "upload" }
+                ));
+            }
+            let galley = ui
+                .painter()
+                .layout_no_wrap(text, egui::FontId::monospace(14.), WHITE);
+            let pos = screen.min + vec2(20., 56.);
+            ui.painter().rect_filled(
+                Rect::from_min_size(pos, galley.size()).expand(9.),
+                6.,
+                Color32::from_black_alpha(205),
+            );
+            ui.painter().galley(pos, galley, WHITE);
+        }
         let video_hit = Rect::from_min_max(
             screen.min + vec2(0.0, 48.0),
             screen.max - vec2(0.0, SEEK_OFFSET + 13.0),

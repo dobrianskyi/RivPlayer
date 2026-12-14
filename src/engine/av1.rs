@@ -14,14 +14,36 @@ use rav1d::{
         picture::Dav1dPicture,
     },
     src::lib::{
-        dav1d_close, dav1d_data_create, dav1d_data_unref, dav1d_default_settings,
+        dav1d_close, dav1d_data_create, dav1d_data_unref, dav1d_default_settings, dav1d_flush,
         dav1d_get_picture, dav1d_open, dav1d_picture_unref, dav1d_send_data,
     },
 };
 
 use super::decode::Picture;
 
+// Never send the raw context to another thread. Only persistent playback
+// workers enable the one-entry cache; CLI checks and previews close normally.
+#[derive(Default)]
+struct Idle {
+    enabled: bool,
+    threads: usize,
+    context: Option<Dav1dContext>,
+}
+impl Drop for Idle {
+    fn drop(&mut self) {
+        if self.context.is_some() {
+            // SAFETY: the thread-local slot exclusively owns this idle context.
+            unsafe { dav1d_close(Some(NonNull::from(&mut self.context))) };
+        }
+    }
+}
+thread_local! {static IDLE:std::cell::RefCell<Idle>=Default::default();}
+pub(super) fn enable_reuse() {
+    IDLE.with_borrow_mut(|idle| idle.enabled = true);
+}
+
 pub struct Av1 {
+    threads: usize,
     context: Option<Dav1dContext>,
     preroll: Option<(oxideav_core::TimeBase, f64)>,
     prior: Option<RawPicture>,
@@ -40,17 +62,26 @@ impl Av1 {
         settings.frame_size_limit = 8192 * 4320;
         settings.all_layers = 0;
         let mut decoder = Self {
-            context: None,
+            threads,
+            context: IDLE.with_borrow_mut(|idle| {
+                if idle.threads == threads {
+                    idle.context.take()
+                } else {
+                    None
+                }
+            }),
             preroll: None,
             prior: None,
         };
-        // SAFETY: both storage locations are valid and settings are initialized.
-        check(unsafe {
-            dav1d_open(
-                Some(NonNull::from(&mut decoder.context)),
-                Some(NonNull::from(&mut settings)),
-            )
-        })?;
+        if decoder.context.is_none() {
+            // SAFETY: both storage locations are valid and settings are initialized.
+            check(unsafe {
+                dav1d_open(
+                    Some(NonNull::from(&mut decoder.context)),
+                    Some(NonNull::from(&mut settings)),
+                )
+            })?;
+        }
         if let Some(obus) = config_obus(config) {
             decoder.send(obus, None, &mut Vec::new())?;
         }
@@ -94,9 +125,14 @@ impl Av1 {
                 check(status)?;
                 break;
             }
-            let picture = self
-                .receive()?
-                .ok_or_else(|| anyhow::anyhow!("rav1d did not accept input or return a frame"))?;
+            // EAGAIN from send_data can mean an unfinished temporal unit.
+            // If no frame is ready, a second get_picture drains the workers.
+            // Only drain on backpressure, not after every successful send.
+            let picture = match self.receive()? {
+                Some(frame) => Some(frame),
+                None => self.receive()?,
+            }
+            .ok_or_else(|| anyhow::anyhow!("rav1d did not accept input or return a frame"))?;
             self.collect(picture, out)?;
         }
         // A second get_picture without new input drains rav1d’s frame workers.
@@ -151,6 +187,22 @@ fn check(result: Dav1dResult) -> Result<()> {
 
 impl Drop for Av1 {
     fn drop(&mut self) {
+        self.prior = None;
+        if !std::thread::panicking()
+            && let Some(ctx) = self.context
+        {
+            IDLE.with_borrow_mut(|idle| {
+                if idle.enabled && idle.context.is_none() {
+                    // SAFETY: no callers or outstanding frame handles remain.
+                    unsafe { dav1d_flush(ctx) };
+                    idle.threads = self.threads;
+                    idle.context = self.context.take();
+                }
+            });
+        }
+        if self.context.is_none() {
+            return;
+        }
         // SAFETY: this is the unique owning context slot and close clears it.
         unsafe { dav1d_close(Some(NonNull::from(&mut self.context))) };
     }
@@ -212,7 +264,7 @@ impl RawPicture {
             let src = picture.data[plane]
                 .ok_or_else(|| anyhow::anyhow!("Missing AV1 plane"))?
                 .cast::<u8>();
-            let mut data = Vec::with_capacity(row_bytes * rows as usize);
+            let mut data = super::decode::plane_buffer(row_bytes * rows as usize);
             for y in 0..rows as isize {
                 // SAFETY: rav1d supplies one readable row at each signed stride.
                 let row = unsafe {
@@ -226,6 +278,8 @@ impl RawPicture {
             });
         }
         Ok(Picture {
+            #[cfg(feature = "vaapi")]
+            dma: None,
             timestamp,
             width,
             height,

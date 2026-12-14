@@ -22,7 +22,31 @@ enum Codec {
     Av1(Box<Av1Decoder>),
 }
 
+pub(super) fn prefer_hardware(params: &CodecParameters, options: super::Options) -> bool {
+    use super::DecodeMode::*;
+    let codec = params.codec_id.as_str();
+    if !matches!(codec, "h264" | "h265" | "hevc" | "av1" | "vp9") {
+        return false;
+    }
+    match options.mode {
+        Software => false,
+        Vaapi | Eco => true,
+        Auto => {
+            // Avoid the GPU round trip for small streams and fast SIMD AV1.
+            let pixels = u64::from(params.width.unwrap_or_default())
+                * u64::from(params.height.unwrap_or_default());
+            options.device.is_some()
+                || (pixels >= 1280 * 720
+                    && (matches!(codec, "hevc" | "h265")
+                        || options.direct && (codec != "av1" || pixels > 1920 * 1080)
+                        || super::decode::decode_threads() < 4))
+        }
+    }
+}
+
 pub struct VaDecoder {
+    pub device: u16,
+    direct: bool,
     codec: Codec,
     length_size: u8,
     color: ColorSignal,
@@ -30,23 +54,45 @@ pub struct VaDecoder {
 }
 
 impl VaDecoder {
-    pub fn open(params: &CodecParameters) -> Result<Self> {
+    pub fn open(params: &CodecParameters, options: super::Options) -> Result<Self> {
         let id = params.codec_id.as_str();
         let family = if id == "h265" { "hevc" } else { id };
-        let mut display = None;
-        for index in 0..16 {
-            let Ok(path) = oxideav_vaapi::device_path_for_index(index) else {
-                break;
-            };
-            if let Ok(candidate) = Display::open_drm(&path)
-                && let Ok(matrix) = candidate.entrypoint_matrix()
-                && oxideav_vaapi::codec_decode_supported(&matrix, family)
-            {
-                display = Some(candidate);
-                break;
-            }
+        let mut nodes = super::render_nodes();
+        if let Some(device) = options.device {
+            nodes.retain(|&id| id == device);
+        } else if options.mode == super::DecodeMode::Eco {
+            // Prefer a UMA adapter, then the boot display on hybrid machines.
+            nodes.sort_by_key(|id| {
+                let path = format!("/sys/class/drm/renderD{id}/device");
+                let boot = std::fs::read_to_string(format!("{path}/boot_vga"))
+                    .is_ok_and(|s| s.trim() == "1");
+                let integrated = std::fs::read_to_string(format!("{path}/mem_info_vram_total"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .is_some_and(|n| n <= 4 << 30);
+                (!integrated, !boot)
+            });
         }
-        let display = display.context("No VA-API device exposes this codec")?;
+        if options.direct && options.mode != super::DecodeMode::Eco {
+            nodes.sort_by_key(|&id| Some(id) != options.render_node);
+        }
+        let (device, mut display) = nodes
+            .into_iter()
+            .find_map(|id| {
+                let path = format!("/dev/dri/renderD{id}");
+                let candidate = Display::open_drm(std::path::Path::new(&path)).ok()?;
+                let matrix = candidate.entrypoint_matrix().ok()?;
+                oxideav_vaapi::codec_decode_supported(&matrix, family).then_some((id, candidate))
+            })
+            .context("No selected VA-API device exposes this codec")?;
+        let direct = options.direct && options.render_node.is_none_or(|id| id == device);
+        if direct {
+            display.reserve_presentation(if matches!(family, "av1" | "vp9") {
+                10
+            } else {
+                16
+            });
+        }
         let extra = &params.extradata;
         let mut length_size = 0;
         let codec = match id {
@@ -82,6 +128,8 @@ impl VaDecoder {
             _ => bail!("No VA-API adapter for {id}"),
         };
         Ok(Self {
+            device,
+            direct,
             codec,
             length_size,
             color: params.color_signal,
@@ -101,6 +149,19 @@ impl VaDecoder {
                 let Some(p) = decoder.decode(&packet.data)? else {
                     return Ok(Vec::new());
                 };
+                if self.direct
+                    && let Some(picture) = export(
+                        decoder.session(),
+                        p.slot,
+                        p.width,
+                        p.height,
+                        p.bit_depth,
+                        pts,
+                        color,
+                    )
+                {
+                    return Ok(vec![picture]);
+                }
                 return Ok(vec![read(
                     p.width,
                     p.height,
@@ -114,6 +175,19 @@ impl VaDecoder {
                 let Some(p) = decoder.decode(&packet.data)? else {
                     return Ok(Vec::new());
                 };
+                if self.direct
+                    && let Some(picture) = export(
+                        decoder.session(),
+                        p.slot,
+                        p.width,
+                        p.height,
+                        p.bit_depth,
+                        pts,
+                        color,
+                    )
+                {
+                    return Ok(vec![picture]);
+                }
                 return Ok(vec![read(
                     p.width,
                     p.height,
@@ -127,7 +201,16 @@ impl VaDecoder {
                 let mut pictures = decoder.decode(sample_nals(&packet.data, self.length_size)?)?;
                 pictures.extend(decoder.flush()?);
                 for p in pictures {
-                    let (_, _, w, h) = p.crop;
+                    let (x, y, w, h) = p.crop;
+                    if self.direct
+                        && x == 0
+                        && y == 0
+                        && let Some(picture) =
+                            export(decoder.session(), p.slot, w, h, p.bit_depth, pts, color)
+                    {
+                        self.reorder.push(picture);
+                        continue;
+                    }
                     self.reorder
                         .push(read(w, h, p.bit_depth, pts, color, |out| {
                             decoder.read(&p, out)
@@ -138,7 +221,16 @@ impl VaDecoder {
                 let mut pictures = decoder.decode(sample_nals(&packet.data, self.length_size)?)?;
                 pictures.extend(decoder.flush()?);
                 for p in pictures.into_iter().filter(|p| p.output) {
-                    let (_, _, w, h) = p.crop;
+                    let (x, y, w, h) = p.crop;
+                    if self.direct
+                        && x == 0
+                        && y == 0
+                        && let Some(picture) =
+                            export(decoder.session(), p.slot, w, h, p.bit_depth, pts, color)
+                    {
+                        self.reorder.push(picture);
+                        continue;
+                    }
                     self.reorder
                         .push(read(w, h, p.bit_depth, pts, color, |out| {
                             decoder.read(&p, out)
@@ -195,6 +287,31 @@ fn hevc_config(data: &[u8]) -> Result<(u8, Vec<&[u8]>)> {
     Ok(((header[21] & 3) + 1, nals))
 }
 
+fn export(
+    session: Option<&oxideav_vaapi::session::DecodeSession>,
+    slot: usize,
+    width: u32,
+    height: u32,
+    bits: u8,
+    pts: Option<i64>,
+    color: ColorSignal,
+) -> Option<Picture> {
+    let dma = super::DmaFrame::export(session?, slot, width, height, bits)?;
+    Some(Picture {
+        width,
+        height,
+        color,
+        timestamp: pts,
+        p010: bits == 10,
+        format: PixelFormat::Nv12,
+        frame: VideoFrame {
+            pts,
+            planes: Vec::new(),
+        },
+        dma: Some(dma),
+    })
+}
+
 fn read(
     width: u32,
     height: u32,
@@ -214,8 +331,13 @@ fn read(
     let bytes = if bits == 8 { 1 } else { 2 };
     let y_stride = width as usize * bytes;
     let uv_stride = width.div_ceil(2) as usize * bytes * 2;
-    let mut y = vec![0; y_stride * height as usize];
-    let mut uv = vec![0; uv_stride * height.div_ceil(2) as usize];
+    let plane = |bytes| {
+        let mut data = super::decode::plane_buffer(bytes);
+        data.resize(bytes, 0);
+        data
+    };
+    let mut y = plane(y_stride * height as usize);
+    let mut uv = plane(uv_stride * height.div_ceil(2) as usize);
     copy(&mut Planes::new(&mut y, y_stride, &mut uv, uv_stride))?;
     let planes = vec![
         VideoPlane {
@@ -228,6 +350,7 @@ fn read(
         },
     ];
     Ok(Picture {
+        dma: None,
         timestamp: pts,
         width,
         height,

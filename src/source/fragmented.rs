@@ -31,6 +31,7 @@ struct Sample {
 
 struct Track {
     samples: Vec<Sample>,
+    keys: Vec<(i64, usize)>,
     next: usize,
 }
 
@@ -97,7 +98,11 @@ impl Fragmented {
                         discard: false,
                     })
                     .collect();
-                Track { samples, next: 0 }
+                Track {
+                    samples,
+                    next: 0,
+                    keys: Vec::new(),
+                }
             })
             .collect();
         let mut clocks: Vec<_> = tracks
@@ -231,6 +236,16 @@ impl Fragmented {
                     sample.discard = discard;
                 }
             }
+            if stream.params.media_type == MediaType::Video {
+                track.keys = track
+                    .samples
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.key)
+                    .map(|(i, s)| (s.pts, i))
+                    .collect();
+                track.keys.sort_unstable();
+            }
             let end = track
                 .samples
                 .iter()
@@ -308,13 +323,18 @@ impl Demuxer for Fragmented {
             .position(|s| s.index == stream_index)
             .ok_or_else(|| Error::invalid("Unknown MP4 stream"))?;
         let primary = &self.tracks[index];
-        let wanted = primary
-            .samples
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.key && s.pts <= pts)
-            .max_by_key(|(_, s)| s.pts)
-            .map_or(0, |(i, _)| i);
+        let wanted = if !primary.keys.is_empty() {
+            let end = primary.keys.partition_point(|&(time, _)| time <= pts);
+            primary.keys[..end].last().map_or(0, |&(_, i)| i)
+        } else {
+            primary
+                .samples
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.key && s.pts <= pts)
+                .max_by_key(|(_, s)| s.pts)
+                .map_or(0, |(i, _)| i)
+        };
         let sample = *primary.samples.get(wanted).ok_or(Error::Eof)?;
         let real_time = seconds(sample.dts, self.streams[index].time_base);
         for (i, track) in self.tracks.iter_mut().enumerate() {

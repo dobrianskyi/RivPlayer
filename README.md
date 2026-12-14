@@ -27,6 +27,8 @@ Download [install-rivplayer.sh](https://github.com/dobrianskyi/RivPlayer/release
 
 You can combine options, for example `bash install-rivplayer.sh --model english --model hy-mt`. The standard installation downloads about 111 MiB. The complete set downloads about 6.4 GiB. Downloads come from RivPlayer’s GitHub Releases. Run the same command again after a connection drop to resume. Compatible installed packages are skipped on update.
 
+The local regression fixture `tests/fixtures/av1-opus.mkv` is synthetic, generated with FFmpeg using `-f lavfi -i testsrc2=s=96x64:r=30:d=3 -f lavfi -i sine=d=3:r=48000 -ac 2 -c:a libopus -b:a 32k -c:v libsvtav1 -preset 10 -g 60 -crf 50`. It exercises AV1 backpressure and Opus trimming without network downloads.
+
 ### Language learning in the player
 
 **Bilingual subtitles and replay controls.** The Russian translation follows the English line. The toolbar lets you replay a phrase, mark an A–B passage and adjust playback speed.
@@ -137,6 +139,8 @@ Packages go to `dist/arch/`. The default `--player` mode builds only the player.
 - In **History**, use the list-plus button or right-click a video and choose **Add to Playlist** to append it to the current playlist.
 - Right-click the video for **File → Open…**, **Settings**, and **File Information**. **Settings → Controls** configures single-click and double-click actions and the scroll-wheel seek step. The defaults are play/pause, fullscreen, and five seconds. **File Information** shows file details and the active decoder.
 - Set **Settings → General → Hardware acceleration** to **Off** and restart RivPlayer to use the CPU for video decoding and Mesa software rendering. The setting is saved locally and applies to RivPlayer. The desktop compositor continues to manage the display.
+- Press **I** to show playback statistics: codec and resolution, average decode time, displayed frames per second, skipped frames, video offset from the playback clock, startup/seek readiness time, video queue and audio device latency. Hardware playback also shows the DRM render node and whether DMA-BUF is active.
+- **Settings → Display** selects Automatic, CPU, VA-API or Energy saving. Automatic considers codec, resolution, available CPU parallelism and direct rendering support. It favors software for 1080p AV1 on multicore machines. Energy saving prefers integrated graphics. Select a render node to override automatic device selection. Clear **Use DMA-BUF when available** to force conventional uploads. To keep hardware rendering with software decoding, leave **General → Hardware acceleration** on and select **CPU** under Display.
 - Seek previews are generated in a background thread and cached. Play and pause display a short overlay. Pausing stops the playback clock and releases queued samples. Resuming synchronizes video and audio to the saved position.
 - KDE media keys and the media widget use MPRIS for play, pause, seeking, and playlist navigation.
 - If the audio output fails, RivPlayer retries the connection up to three times from the current position. Audio failures and reconnection attempts are written to the application log.
@@ -188,7 +192,7 @@ For damaged MPEG-2, the decoder can use a reference frame to conceal an error. I
 
 The [source layer](src/source.rs) gives the [playback engine](src/engine) random access to media or hands it a demuxer for split video and audio sources. The engine handles demuxing, decoding, seeking, synchronization, audio, and frame queues. The [UI](src/ui) displays frames and converts YUV to RGB in OpenGL.
 
-The engine uses [OxideAV](https://github.com/OxideAV/oxideav-workspace), [rav1d](https://github.com/memorysafety/rav1d), [Symphonia](https://github.com/pdeljanov/Symphonia), and a pinned revision of an [OxideAV VA-API adapter](https://github.com/OxideAV/oxideav-vaapi/pull/6). The decoded video queue has a 48 MiB budget per decoding session, with room for one larger frame when the queue is empty. With VA-API, decoded surfaces pass through system memory before upload to OpenGL. Ten-bit P010 frames keep their native plane layout. Vulkan Video and a YouTube client are future work.
+The engine uses [OxideAV](https://github.com/OxideAV/oxideav-workspace), [rav1d](https://github.com/memorysafety/rav1d), [Symphonia](https://github.com/pdeljanov/Symphonia), and a [vendored VA-API adapter with presentation leases](vendor/oxideav-vaapi/RIVPLAYER.md). The decoded video queue has a 48 MiB budget per decoding session, with room for one larger frame when the queue is empty. The CPU plane pool retains at most 32 MiB. On compatible EGL drivers, VA-API surfaces are exported as DMA-BUF layers and sampled directly by OpenGL. The decoder cannot overwrite a surface still being displayed. Unsupported layouts, incompatible GPUs or import failures revert to ordinary texture uploads. Ten-bit P010 frames keep their native plane layout. Vulkan Video and a YouTube client are future work.
 
 ## Test with media files
 
@@ -206,6 +210,8 @@ The engine uses [OxideAV](https://github.com/OxideAV/oxideav-workspace), [rav1d]
 The codec suite checks timestamps and PCM after seeks, audio/video synchronization, damaged VOB playback, DTS Core against reference PCM, and bitmap subtitles. It uses public samples from the [FFmpeg sample archive](https://samples.ffmpeg.org/), the [FATE suite](https://fate-suite.ffmpeg.org/), and [libbitsub-core](https://github.com/altqx/libbitsub/tree/73c7e795808c35f4e63965e5351228d7437627f6/crates/core/src/testfiles).
 
 Dependency licenses and source links are in the [third-party notices](docs/THIRD-PARTY-NOTICES.txt).
+
+The local regression fixture `tests/fixtures/av1-opus.mkv` is synthetic, generated with FFmpeg using `-f lavfi -i testsrc2=s=96x64:r=30:d=3 -f lavfi -i sine=d=3:r=48000 -ac 2 -c:a libopus -b:a 32k -c:v libsvtav1 -preset 10 -g 60 -crf 50`. It exercises AV1 backpressure and Opus trimming without network downloads.
 
 ### Language learning
 

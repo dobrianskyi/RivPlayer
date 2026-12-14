@@ -29,11 +29,14 @@ static DICTIONARY: LazyLock<Dictionary> = LazyLock::new(|| {
     use super::dictionary::rows;
     let mut entries = HashMap::<_, Vec<_>>::new();
     for [word, pos, translation] in rows("SELECT word,pos,meaning FROM senses ORDER BY id") {
-        entries.entry(word).or_default().push(SenseEntry { pos, translation });
+        entries
+            .entry(word)
+            .or_default()
+            .push(SenseEntry { pos, translation });
     }
-    for [word, pos, translation, _, _] in
-        rows("SELECT word,pos,meaning,en,ru FROM glosses WHERE pos NOT IN ('artifact','proper noun') ORDER BY id")
-    {
+    for [word, pos, translation] in rows(
+        "SELECT word,pos,meaning FROM glosses WHERE pos NOT IN ('artifact','proper noun') ORDER BY id",
+    ) {
         let senses = entries.entry(word).or_default();
         if !senses.iter().any(|sense| sense.translation == translation) {
             senses.insert(0, SenseEntry { pos, translation });
@@ -55,7 +58,10 @@ static DICTIONARY: LazyLock<Dictionary> = LazyLock::new(|| {
             .get(word)
             .filter(|reading| reading.ipa == sense_ipa)
             .map_or("", |reading| reading.russian);
-        ipa.entry((word, pos)).or_insert(Reading { ipa: sense_ipa, russian });
+        ipa.entry((word, pos)).or_insert(Reading {
+            ipa: sense_ipa,
+            russian,
+        });
     }
     for (word, reading) in readings {
         ipa.insert((word, ""), reading);
@@ -70,7 +76,10 @@ static DICTIONARY: LazyLock<Dictionary> = LazyLock::new(|| {
 pub fn warm_dictionary() {
     static START: std::sync::Once = std::sync::Once::new();
     START.call_once(|| {
-        std::thread::spawn(|| LazyLock::force(&DICTIONARY));
+        std::thread::spawn(|| {
+            rivplayer::source::background_io();
+            LazyLock::force(&DICTIONARY);
+        });
     });
 }
 
@@ -933,8 +942,17 @@ mod tests {
         // Examples are authored pairs with a translation.
         let hello = DICTIONARY.entries["hello"][0];
         let pairs = super::super::dictionary::examples("hello", hello.pos, hello.translation);
-        assert!(pairs.iter().any(|(en, ru)| en.contains("ello") && !ru.is_empty()));
-        assert!(DICTIONARY.pronunciation("hello", "").unwrap().contains(" · "));
+        assert!(
+            pairs
+                .iter()
+                .any(|(en, ru)| en.contains("ello") && !ru.is_empty())
+        );
+        assert!(
+            DICTIONARY
+                .pronunciation("hello", "")
+                .unwrap()
+                .contains(" · ")
+        );
         assert!(tokens("Xqzzt")[0].lemma.is_none());
     }
 }

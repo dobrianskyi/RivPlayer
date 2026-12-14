@@ -18,6 +18,13 @@ use super::subtitle_translation::{Engine, Language};
 
 pub struct Library(Connection);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecoderSettings {
+    pub mode: rivplayer::engine::DecodeMode,
+    pub node: Option<u16>,
+    pub direct: bool,
+}
+
 pub const DEFAULT_PLAYLIST: i64 = 0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -146,6 +153,42 @@ impl Library {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn decoder(&self) -> Result<DecoderSettings> {
+        use rivplayer::engine::DecodeMode::*;
+        Ok(self.0.query_row(
+            "SELECT decode_mode,render_node,direct_video FROM ui_preferences WHERE id=1",
+            [],
+            |row| {
+                let mode = match row.get::<_, i64>(0)? {
+                    1 => Software,
+                    2 => Vaapi,
+                    3 => Eco,
+                    _ => Auto,
+                };
+                Ok(DecoderSettings {
+                    mode,
+                    node: row.get(1)?,
+                    direct: row.get(2)?,
+                })
+            },
+        )?)
+    }
+
+    pub fn save_decoder(&self, settings: DecoderSettings) -> Result<()> {
+        use rivplayer::engine::DecodeMode::*;
+        let id = match settings.mode {
+            Auto => 0,
+            Software => 1,
+            Vaapi => 2,
+            Eco => 3,
+        };
+        self.0.execute(
+            "UPDATE ui_preferences SET decode_mode=?1, render_node=?2, direct_video=?3 WHERE id=1",
+            params![id, settings.node, settings.direct],
+        )?;
+        Ok(())
+    }
+
     pub fn hardware_acceleration(&self) -> Result<bool> {
         Self::read_hardware_acceleration(&self.0)
     }
@@ -243,6 +286,17 @@ impl Library {
         )?;
         let schema = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for (table, column, definition) in [
+            (
+                "ui_preferences",
+                "decode_mode",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            ("ui_preferences", "render_node", "INTEGER"),
+            (
+                "ui_preferences",
+                "direct_video",
+                "INTEGER NOT NULL DEFAULT 1",
+            ),
             (
                 "ui_preferences",
                 "hardware_acceleration",
@@ -1102,9 +1156,25 @@ mod tests {
 
         let db = Library::init(db)?;
         assert!(db.hardware_acceleration()?);
+        use rivplayer::engine::DecodeMode;
+        assert_eq!(
+            db.decoder()?,
+            DecoderSettings {
+                mode: DecodeMode::Auto,
+                node: None,
+                direct: true
+            }
+        );
+        let settings = DecoderSettings {
+            mode: DecodeMode::Eco,
+            node: Some(129),
+            direct: false,
+        };
+        db.save_decoder(settings)?;
         db.save_hardware_acceleration(false)?;
         let db = Library::init(db.0)?;
         assert!(!db.hardware_acceleration()?);
+        assert_eq!(db.decoder()?, settings);
         db.save_hardware_acceleration(true)?;
         assert!(db.hardware_acceleration()?);
         Ok(())

@@ -332,6 +332,7 @@ impl Worker {
         let thread = thread::Builder::new()
             .name("subtitle-translation".into())
             .spawn(move || {
+                rivplayer::source::background_io();
                 let running = || {
                     alive
                         .lock()

@@ -33,6 +33,8 @@ pub struct Inputs<'a> {
     pub clock_size: &'a mut ClockSize,
     pub translation_enabled: &'a mut bool,
     pub network_previews: &'a mut bool,
+    pub decoder: &'a mut super::library::DecoderSettings,
+    pub nodes: &'a [u16],
     pub hardware_acceleration: &'a mut bool,
     pub software_rendering: bool,
     pub clock: &'a mut Clock,
@@ -115,8 +117,29 @@ pub fn show(
                             SettingsTab::Controls => show_controls(ui, inputs.mouse),
                             SettingsTab::General => show_general(ui, &mut inputs),
                             SettingsTab::Display => {
-                                ui.weak("Reserved for future settings.");
-                                ui.add_space((bounds.y - 145.0).clamp(6.0, 88.0));
+                                use rivplayer::engine::DecodeMode::*;
+                                ui.label("Video decoder");
+                                ui.add_enabled_ui(!inputs.software_rendering && cfg!(feature="vaapi"),|ui|{
+                                    ui.horizontal_wrapped(|ui|{
+                                        for (mode,label) in [(Auto,"Automatic"),(Software,"CPU"),(Vaapi,"VA-API"),(Eco,"Energy saving")]{
+                                            ui.selectable_value(&mut inputs.decoder.mode,mode,label);
+                                        }
+                                    });
+                                    ui.add_space(8.);
+                                    ui.label("GPU");
+                                    ui.horizontal_wrapped(|ui|{
+                                        ui.selectable_value(&mut inputs.decoder.node,None,"Automatic");
+                                        for &node in inputs.nodes{
+                                            ui.selectable_value(&mut inputs.decoder.node,Some(node),format!("renderD{node}"));
+                                        }
+                                    });
+                                    ui.checkbox(&mut inputs.decoder.direct,"Use DMA-BUF when available");
+                                });
+                                if inputs.software_rendering {
+                                    ui.weak("Enable hardware acceleration in General and restart to use a GPU.");
+                                } else {
+                                    ui.weak("Energy saving prefers integrated graphics. VA-API requires hardware support. Press I during playback for statistics.");
+                                }
                             }
                         });
                 }

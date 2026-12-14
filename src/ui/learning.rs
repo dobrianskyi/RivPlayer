@@ -119,7 +119,12 @@ impl Learning {
             return None;
         }
         let position = player.position();
-        let current = active_cue(cues, position);
+        let from = if translated.is_none() {
+            player.cue_start(selected, position).min(cues.len())
+        } else {
+            0
+        };
+        let current = active_cue(&cues[from..], position).map(|i| i + from);
         let followed = follow.then(|| {
             let index = current.unwrap_or_else(|| {
                 cues.partition_point(|cue| cue.start <= position)

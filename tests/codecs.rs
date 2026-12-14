@@ -308,3 +308,21 @@ fn external_subtitles_follow_the_timeline() -> Result<()> {
     }
     Ok(())
 }
+
+// Synthetic 3s testsrc2 (96x64 @ 30 fps, SVT-AV1 preset 10, GOP 60)
+// and a 48 kHz stereo sine. This stream triggers rav1d backpressure;
+// both Opus priming and the final Matroska discard padding are nonzero.
+#[test]
+fn av1_backpressure_and_gapless_opus() -> Result<()> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/av1-opus.mkv");
+    let full = decode(&path, 0.)?;
+    assert_eq!(full.video_count, 90);
+    assert_eq!(full.audio_count, 144000);
+    assert!(full.first_audio.unwrap().abs() < 1. / 48000.);
+    assert!((full.last_audio.unwrap() - 3.).abs() < 1. / 48000.);
+    let seek = decode(&path, 1.125)?;
+    assert!((seek.first_video.unwrap() - 1.125).abs() < 0.001);
+    assert!((seek.first_audio.unwrap() - 1.125).abs() < 1. / 48000.);
+    assert!((seek.last_audio.unwrap() - 3.).abs() < 1. / 48000.);
+    Ok(())
+}

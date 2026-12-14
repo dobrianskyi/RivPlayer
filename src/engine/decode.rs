@@ -32,6 +32,40 @@ pub struct Picture {
     pub p010: bool,
     pub color: oxideav_core::ColorSignal,
     pub frame: VideoFrame,
+    #[cfg(feature = "vaapi")]
+    pub dma: Option<super::DmaFrame>,
+}
+
+// Exact-size reuse keeps an old UHD allocation from inflating a later SD
+// session. Never block the UI while returning a presented picture.
+const IDLE_BYTES: usize = 32 * 1024 * 1024;
+static PLANES: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+pub(super) fn plane_buffer(bytes: usize) -> Vec<u8> {
+    if let Ok(mut pool) = PLANES.try_lock()
+        && let Some(i) = pool.iter().position(|v| v.capacity() == bytes)
+    {
+        return pool.swap_remove(i);
+    }
+    Vec::with_capacity(bytes)
+}
+impl Drop for Picture {
+    fn drop(&mut self) {
+        if let Ok(mut pool) = PLANES.try_lock() {
+            let mut used: usize = pool.iter().map(Vec::capacity).sum();
+            for plane in &mut self.frame.planes {
+                let size = plane.data.capacity();
+                if !(4096..=IDLE_BYTES).contains(&size) {
+                    continue;
+                }
+                while !pool.is_empty() && (used + size > IDLE_BYTES || pool.len() >= 24) {
+                    used -= pool.remove(0).capacity();
+                }
+                used += size;
+                plane.data.clear();
+                pool.push(std::mem::take(&mut plane.data));
+            }
+        }
+    }
 }
 
 pub enum VideoDecoder {
@@ -60,8 +94,12 @@ impl VideoDecoder {
         )
     }
 
-    pub fn open(ctx: &RuntimeContext, params: &CodecParameters, mode: DecodeMode) -> Result<Self> {
-        Self::open_with_threads(ctx, params, mode, decode_threads())
+    pub fn open(
+        ctx: &RuntimeContext,
+        params: &CodecParameters,
+        options: super::Options,
+    ) -> Result<Self> {
+        Self::configured(ctx, params, options, decode_threads())
     }
 
     pub(super) fn open_with_threads(
@@ -70,9 +108,26 @@ impl VideoDecoder {
         mode: DecodeMode,
         threads: usize,
     ) -> Result<Self> {
+        Self::configured(
+            ctx,
+            params,
+            super::Options {
+                mode,
+                ..Default::default()
+            },
+            threads,
+        )
+    }
+    fn configured(
+        ctx: &RuntimeContext,
+        params: &CodecParameters,
+        options: super::Options,
+        threads: usize,
+    ) -> Result<Self> {
+        let mode = options.mode;
         #[cfg(feature = "vaapi")]
-        if mode != DecodeMode::Software {
-            match super::vaapi::VaDecoder::open(params) {
+        if super::vaapi::prefer_hardware(params, options) {
+            match super::vaapi::VaDecoder::open(params, options) {
                 Ok(decoder) => return Ok(Self::Vaapi(Box::new(decoder))),
                 Err(err) if mode == DecodeMode::Vaapi => {
                     return Err(err).context("Initializing VA-API");
@@ -113,6 +168,13 @@ impl VideoDecoder {
         Ok(Self::Oxide(decoder, Box::new(params)))
     }
 
+    pub fn device(&self) -> Option<u16> {
+        #[cfg(feature = "vaapi")]
+        if let Self::Vaapi(d) = self {
+            return Some(d.device);
+        }
+        None
+    }
     pub fn backend(&self) -> &'static str {
         match self {
             Self::Oxide(..) | Self::Mpeg(_) => "OxideAV",
@@ -163,6 +225,8 @@ impl VideoDecoder {
                                 .unwrap_or(params.color_signal)
                                 .or(input.color_signal);
                             output.push(Picture {
+                                #[cfg(feature = "vaapi")]
+                                dma: None,
                                 timestamp: frame.pts,
                                 width,
                                 height,
@@ -208,6 +272,8 @@ impl MpegVideo {
             let (width, height, format) =
                 planar_format(&frame).context("Missing MPEG video planes")?;
             frames.push(Picture {
+                #[cfg(feature = "vaapi")]
+                dma: None,
                 timestamp: self.clock.timestamp(Some(self.frame_index)),
                 width,
                 height,
@@ -341,6 +407,7 @@ pub enum AudioDecoder {
     Dts(Box<dyn oxideav_core::Decoder>),
     Opus {
         decoder: Opus,
+        scratch: Vec<f32>,
         channels: usize,
         layout: DialogueLayout,
         gain: f32,
@@ -416,6 +483,7 @@ impl AudioDecoder {
                 )?))
             };
             return Ok(Self::Opus {
+                scratch: vec![0.0; 5760 * channels],
                 decoder,
                 channels,
                 layout: if head.get(18) == Some(&1) && matches!(channels, 3 | 5..=8) {
@@ -548,19 +616,21 @@ impl AudioDecoder {
             }
             Self::Opus {
                 decoder,
+                scratch,
                 channels,
                 layout,
                 gain,
             } => {
-                let mut data = vec![0.0; 5760 * *channels];
                 let count = match decoder {
-                    Opus::Standard(decoder) => decoder.decode(&packet.data, 5760, &mut data)?,
+                    Opus::Standard(decoder) => decoder.decode(&packet.data, 5760, scratch)?,
                     Opus::Multistream(decoder) => {
-                        decoder.decode_float(&packet.data, &mut data, false)?
+                        decoder.decode_float(&packet.data, scratch, false)?
                     }
                 };
-                data.truncate(count * *channels);
-                data.iter_mut().for_each(|sample| *sample *= *gain);
+                let mut data = scratch[..count * *channels].to_vec();
+                if *gain != 1.0 {
+                    data.iter_mut().for_each(|sample| *sample *= *gain);
+                }
                 Ok(Samples {
                     rate: 48000,
                     channels: *channels,

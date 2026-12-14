@@ -84,6 +84,7 @@ impl Job {
         let worker = thread::Builder::new()
             .name("subtitle-generation".into())
             .spawn(move || {
+                rivplayer::source::background_io();
                 let update = |event| {
                     let _ = send.send(event);
                     ctx.request_repaint();

@@ -2328,7 +2328,6 @@ dependencies = [
 [[package]]
 name = "oxideav-vaapi"
 version = "0.0.3"
-source = "git+https://github.com/ropoctl/oxideav-vaapi.git?rev=349446c858e66707c44749af9da8197bd6a5e59f#349446c858e66707c44749af9da8197bd6a5e59f"
 dependencies = [
  "dlsym",
  "libc",
@@ -2728,6 +2727,7 @@ dependencies = [
  "flate2",
  "libbitsub-core",
  "libc",
+ "libloading",
  "miniz_oxide 0.9.1",
  "opus-decoder",
  "oxideav-ac3",

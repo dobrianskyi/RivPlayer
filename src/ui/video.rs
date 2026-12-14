@@ -1,3 +1,5 @@
+#[cfg(feature = "vaapi")]
+mod egl;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -111,6 +113,10 @@ pub struct Renderer {
     uploaded: Option<u64>,
     scratch: Vec<u8>,
     pub error: Option<String>,
+    #[cfg(feature = "vaapi")]
+    importer: Option<egl::Importer>,
+    pinned: Option<Arc<Picture>>,
+    pub retry_upload: bool,
 }
 
 struct Uniforms {
@@ -214,15 +220,51 @@ impl Renderer {
                 uploaded: None,
                 scratch: Vec::new(),
                 error: None,
+                #[cfg(feature = "vaapi")]
+                importer: egl::Importer::new(gl),
+                pinned: None,
+                retry_upload: false,
             })
         }
     }
 
-    fn draw(&mut self, gl: &glow::Context, picture: &Picture, serial: u64) -> Result<()> {
+    pub fn render_node(&self) -> Option<u16> {
+        #[cfg(feature = "vaapi")]
+        {
+            self.importer.as_ref()?.node
+        }
+        #[cfg(not(feature = "vaapi"))]
+        {
+            None
+        }
+    }
+
+    pub fn direct(&self) -> bool {
+        #[cfg(feature = "vaapi")]
+        {
+            self.importer.is_some() && self.normalized_16
+        }
+        #[cfg(not(feature = "vaapi"))]
+        {
+            false
+        }
+    }
+
+    fn draw(&mut self, gl: &glow::Context, picture: &Arc<Picture>, serial: u64) -> Result<()> {
         // SAFETY: this method is called only by egui's active GL paint callback.
         unsafe { gl.use_program(Some(self.program)) };
         if self.uploaded != Some(serial) {
+            if self.pinned.is_some() {
+                // Retain the old lease through the last GPU read. This is
+                // normally already complete by the next frame boundary.
+                unsafe { gl.finish() };
+                self.pinned = None;
+            }
             self.upload(gl, picture)?;
+            #[cfg(feature = "vaapi")]
+            if picture.dma.is_some() {
+                self.pinned = Some(picture.clone());
+            }
             self.uploaded = Some(serial);
             self.error = None;
         }
@@ -272,6 +314,27 @@ impl Renderer {
             4..=6 => 1,
             _ => 3,
         };
+        #[cfg(feature = "vaapi")]
+        if let Some(frame) = &picture.dma {
+            self.geometry = [(0, 0, 0); 3];
+            for i in 0..2 {
+                let (w, h) = format
+                    .plane_dimensions(i, picture.width, picture.height)
+                    .context("Invalid DMA dimensions")?;
+                if !self
+                    .importer
+                    .as_ref()
+                    .is_some_and(|importer| importer.attach(gl, self.textures[i], i, frame, w, h))
+                {
+                    self.importer = None;
+                    self.retry_upload = true;
+                    bail!("DMA-BUF import unavailable; switching to texture upload");
+                }
+            }
+        } else {
+            ensure!(planes.len() >= used, "Decoded frame has missing planes");
+        }
+        #[cfg(not(feature = "vaapi"))]
         ensure!(planes.len() >= used, "Decoded frame has missing planes");
         let mut scale = [1.0; 3];
         for (i, plane) in planes.iter().take(used).enumerate() {

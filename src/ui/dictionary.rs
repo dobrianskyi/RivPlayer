@@ -71,11 +71,19 @@ pub fn shared() -> std::sync::MutexGuard<'static, Connection> {
 /// Every row of a query as owned strings, kept for the whole run.
 pub fn rows<const N: usize>(sql: &str) -> Vec<[&'static str; N]> {
     let db = shared();
+    let mut intern = std::collections::HashSet::<&'static str>::new();
     let mut stmt = db.prepare(sql).expect("dictionary query");
     stmt.query_map([], |row| {
         let mut fields = [""; N];
         for (i, field) in fields.iter_mut().enumerate() {
-            *field = Box::leak(row.get::<_, String>(i)?.into_boxed_str());
+            let value = row.get::<_, String>(i)?;
+            *field = if let Some(&known) = intern.get(value.as_str()) {
+                known
+            } else {
+                let text: &'static str = Box::leak(value.into_boxed_str());
+                intern.insert(text);
+                text
+            };
         }
         Ok(fields)
     })
@@ -119,7 +127,12 @@ pub fn examples(word: &str, pos: &str, meaning: &str) -> Vec<(String, String)> {
         )
         .and_then(|mut stmt| {
             stmt.query_map([word], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?, r.get(3)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()
         })
@@ -131,7 +144,11 @@ pub fn examples(word: &str, pos: &str, meaning: &str) -> Vec<(String, String)> {
         .map(|(_, _, en, ru)| (en, ru))
         .take(2)
         .collect::<Vec<_>>();
-    CACHE.lock().unwrap().insert(key, found.clone());
+    let mut cache = CACHE.lock().unwrap();
+    if cache.len() >= 512 {
+        cache.clear();
+    }
+    cache.insert(key, found.clone());
     found
 }
 
@@ -141,5 +158,10 @@ fn dictionary_has_meanings_readings_and_authored_examples() {
     let [ru] = rows::<1>("SELECT ru FROM pronunciation WHERE word='hello'")[0];
     assert!(!ru.is_empty());
     let pairs = examples("big", "adjective", meaning);
-    assert!(!pairs.is_empty() && pairs.iter().all(|(en, ru)| !en.is_empty() && !ru.is_empty()));
+    assert!(
+        !pairs.is_empty()
+            && pairs
+                .iter()
+                .all(|(en, ru)| !en.is_empty() && !ru.is_empty())
+    );
 }

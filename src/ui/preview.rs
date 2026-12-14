@@ -57,10 +57,7 @@ impl Preview {
         let worker = pending.clone();
         let (ready, result) = unbounded();
         thread::spawn(move || {
-            // The decoder can create worker threads. Lower this job's
-            // scheduler priority so they leave playback frames time to run.
-            // SAFETY: who=0 changes only the calling Linux thread.
-            unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 8) };
+            rivplayer::source::background_io();
             while let Ok(request) = worker.recv() {
                 let Request { key, cancelled, .. } = &request;
                 if cancelled.load(Ordering::Relaxed) {

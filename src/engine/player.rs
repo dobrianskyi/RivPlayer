@@ -22,11 +22,21 @@ use super::{
     stretch::Stretch,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Captions {
     Off,
     Sidecar,
     Track(u32),
+}
+
+fn cue_index(cues: &[Cue]) -> Vec<f64> {
+    let mut end = f64::NEG_INFINITY;
+    cues.iter()
+        .map(|cue| {
+            end = end.max(cue.end);
+            end
+        })
+        .collect()
 }
 
 type Transcript = HashMap<u32, Vec<Cue>>;
@@ -95,6 +105,36 @@ impl AudioRecovery {
         self.retry_at = Some(now + Duration::from_millis(*delay));
         self.recovered_at = None;
         true
+    }
+}
+
+type DecodeJob = Box<dyn FnOnce() + Send>;
+
+// Serialise normal seeks on one per-file worker: the previous job returns
+// its indexed reader and AV1 context before the next job checks them out.
+// Prerolled transitions run concurrently and never queue behind playback.
+#[derive(Default)]
+struct Worker(Option<crossbeam_channel::Sender<DecodeJob>>);
+impl Worker {
+    fn submit(&mut self, mut job: DecodeJob) -> std::io::Result<()> {
+        if let Some(tx) = &self.0 {
+            match tx.send(job) {
+                Ok(()) => return Ok(()),
+                Err(err) => job = err.0,
+            }
+        }
+        let (tx, rx) = unbounded::<DecodeJob>();
+        thread::Builder::new()
+            .name("media-decoder".into())
+            .spawn(move || {
+                super::av1::enable_reuse();
+                job();
+                while let Ok(next) = rx.recv() {
+                    next();
+                }
+            })?;
+        self.0 = Some(tx);
+        Ok(())
     }
 }
 
@@ -173,6 +213,7 @@ impl Drop for Session {
 
 impl Session {
     fn spawn(
+        worker: &mut Worker,
         source: Arc<dyn MediaSource>,
         external_audio: Option<PathBuf>,
         options: Options,
@@ -187,112 +228,119 @@ impl Session {
         let worker_cancel = cancel.clone();
         let frame_budget = Arc::new(FrameBudget::default());
         let worker_budget = frame_budget.clone();
-        thread::Builder::new()
-            .name("media-decoder".into())
-            .spawn(move || {
-                let wake = || wake();
-                let mut stretch: Option<Stretch> = None;
-                let mut output_error = None;
-                let mut audio_connected = true;
-                let mut send_audio = |mut chunk| {
-                    while audio_connected && !worker_cancel.load(Ordering::Relaxed) {
-                        match audio_tx.send_timeout(chunk, Duration::from_millis(25)) {
-                            Ok(()) => break,
-                            Err(crossbeam_channel::SendTimeoutError::Timeout(returned)) => {
-                                chunk = returned
-                            }
-                            Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => {
-                                audio_connected = false;
-                                break;
-                            }
+        worker.submit(Box::new(move || {
+            if worker_cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let wake = || wake();
+            let mut stretch: Option<Stretch> = None;
+            let mut output_error = None;
+            let mut audio_connected = true;
+            let mut send_audio = |mut chunk| {
+                while audio_connected && !worker_cancel.load(Ordering::Relaxed) {
+                    match audio_tx.send_timeout(chunk, Duration::from_millis(5)) {
+                        Ok(()) => break,
+                        Err(crossbeam_channel::SendTimeoutError::Timeout(returned)) => {
+                            chunk = returned
+                        }
+                        Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => {
+                            audio_connected = false;
+                            break;
                         }
                     }
-                };
-                let external = external_audio.map(crate::source::LocalFile);
-                let result = pipeline::run_session(
-                    source.as_ref(),
-                    external.as_ref().map(|source| source as &dyn MediaSource),
-                    options,
-                    &worker_cancel,
-                    load_sidecar,
-                    |event| {
-                        match event {
-                            Event::Video(picture) => {
-                                let bytes = picture
-                                    .picture
-                                    .frame
-                                    .planes
-                                    .iter()
-                                    .map(|p| p.data.capacity())
-                                    .sum();
-                                let Some(reservation) =
-                                    worker_budget.reserve(bytes, &worker_cancel)
-                                else {
-                                    return false;
-                                };
-                                if frame_tx
-                                    .send(QueuedPicture {
-                                        picture,
-                                        _reservation: reservation,
-                                    })
-                                    .is_err()
-                                {
-                                    return false;
-                                }
-                                if frame_tx.len() == 1 {
-                                    wake();
+                }
+            };
+            let external = external_audio.map(crate::source::LocalFile);
+            let result = pipeline::run_session(
+                source.as_ref(),
+                external.as_ref().map(|source| source as &dyn MediaSource),
+                options,
+                &worker_cancel,
+                load_sidecar,
+                |event| {
+                    match event {
+                        Event::Video(picture) => {
+                            let bytes: usize = picture
+                                .picture
+                                .frame
+                                .planes
+                                .iter()
+                                .map(|p| p.data.capacity())
+                                .sum();
+                            // Imported surfaces also consume memory while in flight.
+                            let bytes = if bytes == 0 {
+                                picture.picture.width as usize * picture.picture.height as usize * 3
+                                    / if picture.picture.p010 { 1 } else { 2 }
+                            } else {
+                                bytes
+                            };
+                            let Some(reservation) = worker_budget.reserve(bytes, &worker_cancel)
+                            else {
+                                return false;
+                            };
+                            if frame_tx
+                                .send(QueuedPicture {
+                                    picture,
+                                    _reservation: reservation,
+                                })
+                                .is_err()
+                            {
+                                return false;
+                            }
+                            if frame_tx.len() == 1 {
+                                wake();
+                            }
+                        }
+                        Event::Audio(chunk) if rate == 1.0 => send_audio(chunk),
+                        Event::Audio(chunk) => {
+                            if stretch.as_ref().is_some_and(|s| !s.contiguous(&chunk)) {
+                                let mut old = stretch.take().unwrap();
+                                old.drain();
+                                while let Some(output) = old.pull() {
+                                    send_audio(output);
                                 }
                             }
-                            Event::Audio(chunk) if rate == 1.0 => send_audio(chunk),
-                            Event::Audio(chunk) => {
-                                if stretch.as_ref().is_some_and(|s| !s.contiguous(&chunk)) {
-                                    let mut old = stretch.take().unwrap();
-                                    old.drain();
-                                    while let Some(output) = old.pull() {
-                                        send_audio(output);
+                            let dsp = match stretch.as_mut() {
+                                Some(dsp) => dsp,
+                                None => match Stretch::new(&chunk, rate) {
+                                    Ok(dsp) => stretch.insert(dsp),
+                                    Err(err) => {
+                                        output_error = Some(err);
+                                        return false;
                                     }
-                                }
-                                let dsp = match stretch.as_mut() {
-                                    Some(dsp) => dsp,
-                                    None => match Stretch::new(&chunk, rate) {
-                                        Ok(dsp) => stretch.insert(dsp),
-                                        Err(err) => {
-                                            output_error = Some(err);
-                                            return false;
-                                        }
-                                    },
-                                };
-                                dsp.push(&chunk);
+                                },
+                            };
+                            dsp.push(&chunk);
+                            while let Some(output) = dsp.pull() {
+                                send_audio(output);
+                            }
+                        }
+                        event => {
+                            if matches!(event, Event::End(_))
+                                && let Some(mut dsp) = stretch.take()
+                            {
+                                dsp.drain();
                                 while let Some(output) = dsp.pull() {
                                     send_audio(output);
                                 }
                             }
-                            event => {
-                                if matches!(event, Event::End(_))
-                                    && let Some(mut dsp) = stretch.take()
-                                {
-                                    dsp.drain();
-                                    while let Some(output) = dsp.pull() {
-                                        send_audio(output);
-                                    }
-                                }
-                                if tx.send(Notice::Pipeline(event)).is_err() {
-                                    return false;
-                                }
-                                wake();
+                            if tx.send(Notice::Pipeline(event)).is_err() {
+                                return false;
                             }
+                            wake();
                         }
-                        true
-                    },
-                );
-                if let Some(err) = output_error.or_else(|| result.err())
-                    && !worker_cancel.load(Ordering::Relaxed)
-                {
-                    let hardware = err.is::<HardwareError>();
-                    let _ = tx.send(Notice::Error(format!("{err:#}"), hardware));
-                    wake();
-                }
-            })?;
+                    }
+                    true
+                },
+            );
+            if let Some(err) = output_error.or_else(|| result.err())
+                && !worker_cancel.load(Ordering::Relaxed)
+            {
+                let hardware = err.is::<HardwareError>();
+                let _ = tx.send(Notice::Error(format!("{err:#}"), hardware));
+                wake();
+            }
+        }))?;
         Ok(Self {
             frames,
             frame_budget,
@@ -303,9 +351,23 @@ impl Session {
     }
 }
 
+#[derive(Default)]
+struct PlaybackStats {
+    presented: u64,
+    dropped: u64,
+    window: Option<(Instant, u64)>,
+    fps: f64,
+    ready: Duration,
+    offset_ms: f64,
+    decode_ms: f64,
+}
+
 /// Owns playback state and schedules video against the same monotonic clock
 /// used at the audio device's predicted presentation time.
 pub struct Player {
+    worker: Worker,
+    stats: PlaybackStats,
+    cue_ends: HashMap<Captions, Vec<f64>>,
     wake: Arc<dyn Fn() + Send + Sync>,
     source: Option<Arc<dyn MediaSource>>,
     external_audio: Option<PathBuf>,
@@ -348,6 +410,9 @@ pub struct Player {
 impl Player {
     pub fn new(wake: impl Fn() + Send + Sync + 'static, mode: DecodeMode) -> Self {
         Self {
+            worker: Worker::default(),
+            stats: PlaybackStats::default(),
+            cue_ends: HashMap::new(),
             wake: Arc::new(wake),
             source: None,
             external_audio: None,
@@ -439,12 +504,16 @@ impl Player {
         audio: Option<u32>,
         external_audio: Option<PathBuf>,
     ) {
-        self.source = Some(source);
+        self.worker = Worker::default();
+        self.stats = PlaybackStats::default();
+        self.retire_audio();
+        self.source = Some(Arc::new(crate::source::CachedSource::new(source)));
         self.audio_recovery = AudioRecovery::default();
         self.external_audio = external_audio;
         self.external_audio_confirmed = false;
         self.info = None;
         self.notice = None;
+        self.cue_ends.clear();
         self.sidecar = None;
         self.pending_sidecar = None;
         self.sidecar_path = None;
@@ -460,6 +529,9 @@ impl Player {
             video,
             audio,
             mode: self.user_mode,
+            device: self.options.device,
+            direct: self.options.direct,
+            render_node: self.options.render_node,
             track_fallback: true,
             fast_seek_from: None,
         };
@@ -471,11 +543,13 @@ impl Player {
         self.reset_decode(position);
         if let Some(source) = &self.source {
             let load_sidecar = self.sidecar.is_none() && self.pending_sidecar.is_none();
+            let rate = self.rate();
             match Session::spawn(
+                &mut self.worker,
                 source.clone(),
                 self.external_audio.clone(),
                 self.options,
-                self.rate(),
+                rate,
                 load_sidecar,
                 self.wake.clone(),
             ) {
@@ -490,7 +564,11 @@ impl Player {
         self.cancel_transition_preroll();
         self.freeze();
         self.session = None;
-        self.retire_audio();
+        // Keep the live device for a seek. The frozen clock silences the
+        // old feed until Info supplies the replacement queue.
+        if !self.wants_play {
+            self.retire_audio();
+        }
         self.options.position = position;
         self.decoded_end = None;
         self.reached_end = false;
@@ -611,6 +689,7 @@ impl Player {
             && position < from
             && let Some(source) = &self.source
             && let Ok(session) = Session::spawn(
+                &mut Worker::default(),
                 source.clone(),
                 self.external_audio.clone(),
                 Options {
@@ -707,6 +786,7 @@ impl Player {
             self.cancel_transition_preroll();
             self.freeze();
             self.retire_audio();
+            self.worker = Worker::default();
             self.session = None;
             self.next_frame = None;
             self.start_pending = None;
@@ -742,6 +822,23 @@ impl Player {
         self.clock.lock().unwrap().rate = rate;
         if self.has_source() {
             self.restart(position);
+        }
+    }
+
+    pub fn configure_decoder(
+        &mut self,
+        mode: DecodeMode,
+        device: Option<u16>,
+        direct: bool,
+        render_node: Option<u16>,
+    ) {
+        self.options.render_node = render_node;
+        self.user_mode = mode;
+        self.options.mode = mode;
+        self.options.device = device;
+        self.options.direct = direct;
+        if self.has_source() {
+            self.restart(self.position());
         }
     }
 
@@ -849,6 +946,7 @@ impl Player {
         let wake = self.wake.clone();
         let source = source.clone();
         thread::spawn(move || {
+            crate::source::background_io();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 transcript(source.as_ref(), origin, &cancel)
             }))
@@ -899,6 +997,14 @@ impl Player {
         };
     }
 
+    // Monotone prefix maxima preserve overlaps (including long-lived cues)
+    // while skipping the entire expired prefix with one binary search.
+    pub fn cue_start(&self, track: Captions, time: f64) -> usize {
+        self.cue_ends
+            .get(&track)
+            .map_or(0, |ends| ends.partition_point(|&end| end <= time))
+    }
+
     pub fn caption_at(&self, time: f64) -> Option<String> {
         let mut active = Vec::new();
         if self.captions == Captions::Sidecar
@@ -906,7 +1012,7 @@ impl Player {
         {
             let until = cues.partition_point(|cue| cue.start <= time);
             active.extend(
-                cues[..until]
+                cues[self.cue_start(self.captions, time).min(until)..until]
                     .iter()
                     .filter(|c| c.end > time)
                     .map(|cue| cue.text.as_str()),
@@ -919,7 +1025,7 @@ impl Player {
             {
                 let until = cues.partition_point(|cue| cue.start <= time);
                 active.extend(
-                    cues[..until]
+                    cues[self.cue_start(self.captions, time).min(until)..until]
                         .iter()
                         .filter(|cue| cue.end > time)
                         .map(|cue| cue.text.as_str()),
@@ -976,6 +1082,9 @@ impl Player {
         if let Some(load) = &self.transcript_load {
             match load.receive.try_recv() {
                 Ok(Ok(tracks)) => {
+                    for (&id, cues) in &tracks {
+                        self.cue_ends.insert(Captions::Track(id), cue_index(cues));
+                    }
                     self.transcript = Some(tracks);
                     self.transcript_load = None;
                 }
@@ -990,6 +1099,8 @@ impl Player {
         if let Some(pending) = &self.pending_sidecar {
             match pending.try_recv() {
                 Ok(Ok((path, sidecar))) => {
+                    self.cue_ends
+                        .insert(Captions::Sidecar, cue_index(sidecar.cues()));
                     self.sidecar = Some(sidecar);
                     self.sidecar_path = Some(path);
                     self.external = true;
@@ -1062,19 +1173,27 @@ impl Player {
                         && (info.current_audio.is_some() || info.external_audio.is_some())
                         && let Some(rx) = rx
                     {
-                        match AudioOutput::open(rx, self.clock.clone()) {
-                            Ok(audio) => {
-                                self.audio = Some(audio);
-                                if self.audio_recovery.attempts > 0 {
-                                    eprintln!("Audio reconnected at {:.3}s", self.position());
-                                    self.audio_recovery.recovered_at = Some(Instant::now());
-                                    if self.notice.as_deref() == Some("Reconnecting audio…") {
-                                        self.notice = None;
+                        if let Some(audio) = self.audio.as_mut() {
+                            self.transition_epoch = self.transition_epoch.wrapping_add(1);
+                            audio.replace(self.transition_epoch, rx);
+                            self.clock.lock().unwrap().epoch = self.transition_epoch;
+                        } else {
+                            match AudioOutput::open(rx, self.clock.clone()) {
+                                Ok(audio) => {
+                                    self.audio = Some(audio);
+                                    if self.audio_recovery.attempts > 0 {
+                                        eprintln!("Audio reconnected at {:.3}s", self.position());
+                                        self.audio_recovery.recovered_at = Some(Instant::now());
+                                        if self.notice.as_deref() == Some("Reconnecting audio…") {
+                                            self.notice = None;
+                                        }
                                     }
                                 }
+                                Err(error) => self.audio_output_failed(&format!("{error:#}")),
                             }
-                            Err(error) => self.audio_output_failed(&format!("{error:#}")),
                         }
+                    } else if info.current_audio.is_none() && info.external_audio.is_none() {
+                        self.retire_audio();
                     }
                     self.info = Some(info);
                 }
@@ -1090,13 +1209,17 @@ impl Player {
                 Notice::Pipeline(Event::Sidecar(path, sidecar))
                     if !self.external && self.sidecar.is_none() =>
                 {
+                    self.cue_ends
+                        .insert(Captions::Sidecar, cue_index(sidecar.cues()));
                     self.sidecar = Some(sidecar);
                     self.sidecar_path = Some(path);
                 }
                 Notice::Pipeline(Event::Notice(message)) => self.notice = Some(message),
                 Notice::Pipeline(Event::End(end)) => self.decoded_end = Some(end),
                 Notice::Pipeline(_) => {}
-                Notice::Error(message, true) if self.options.mode == DecodeMode::Auto => {
+                Notice::Error(message, true)
+                    if matches!(self.options.mode, DecodeMode::Auto | DecodeMode::Eco) =>
+                {
                     let position = self.position();
                     self.notice = Some(format!("{message}. Switching to software decoding."));
                     self.options.mode = DecodeMode::Software;
@@ -1110,6 +1233,11 @@ impl Player {
             }
         }
         let session = self.session.as_ref()?;
+        // The reused device may still refer to the outgoing queue while the
+        // new worker is opening. Never start the new clock from those samples.
+        if self.start_pending.is_some() && session.audio.is_some() {
+            return None;
+        }
         let mut time = self.position();
         if self.next_frame.is_none() {
             self.next_frame = session.frames.try_recv().ok();
@@ -1129,11 +1257,17 @@ impl Player {
                     && self.audio.is_none()
                     && started.elapsed() >= Duration::from_millis(120)))
         {
+            self.stats.ready = started.elapsed();
+            self.stats.window = None;
             self.start_pending = None;
             self.preroll = false;
             if self.wants_play {
                 let mut clock = self.clock.lock().unwrap();
-                clock.start = Some(Instant::now() + Duration::from_millis(35));
+                let lead = self.audio.as_ref().map_or(Duration::ZERO, |a| {
+                    (a.latency() + Duration::from_millis(5))
+                        .clamp(Duration::from_millis(10), Duration::from_millis(80))
+                });
+                clock.start = Some(Instant::now() + lead);
                 time = clock.position;
             } else {
                 frame = self.next_frame.take().map(|p| p.picture);
@@ -1144,8 +1278,30 @@ impl Player {
             .as_ref()
             .is_some_and(|p| self.wants_play && p.picture.time <= time + 0.006)
         {
+            if frame.is_some() {
+                self.stats.dropped += 1;
+            }
             frame = self.next_frame.take().map(|p| p.picture);
             self.next_frame = session.frames.try_recv().ok();
+        }
+        if let Some(shown) = &frame {
+            let ms = shown.decode_time.as_secs_f64() * 1000.;
+            self.stats.decode_ms = if self.stats.decode_ms == 0. {
+                ms
+            } else {
+                self.stats.decode_ms * 0.9 + ms * 0.1
+            };
+            self.stats.offset_ms = (shown.time - time) * 1000.0;
+            self.stats.presented += 1;
+            let (start, count) = *self
+                .stats
+                .window
+                .get_or_insert_with(|| (Instant::now(), self.stats.presented));
+            if start.elapsed() >= Duration::from_millis(750) {
+                self.stats.fps =
+                    (self.stats.presented - count) as f64 / start.elapsed().as_secs_f64();
+                self.stats.window = None;
+            }
         }
         if let Some(end) = self.decoded_end
             && time >= end
@@ -1154,6 +1310,67 @@ impl Player {
             self.finish_at(end);
         }
         frame
+    }
+
+    pub fn diagnostics(&self) -> String {
+        let Some(info) = &self.info else {
+            return "Opening media…".into();
+        };
+        let video = info
+            .video
+            .iter()
+            .find(|t| Some(t.index) == info.current_video);
+        let audio = info.external_audio.as_ref().or_else(|| {
+            info.audio
+                .iter()
+                .find(|t| Some(t.index) == info.current_audio)
+        });
+        let v = video.map_or_else(
+            || "—".into(),
+            |t| {
+                format!(
+                    "{}  {}×{}  {:.2} fps",
+                    t.codec,
+                    t.width.unwrap_or_default(),
+                    t.height.unwrap_or_default(),
+                    t.video
+                        .as_ref()
+                        .and_then(|d| d.frame_rate)
+                        .unwrap_or_default()
+                )
+            },
+        );
+        let a = audio.map_or_else(
+            || "—".into(),
+            |t| {
+                format!(
+                    "{}  {} Hz  {} ch",
+                    t.codec,
+                    t.sample_rate.unwrap_or_default(),
+                    t.channels.unwrap_or_default()
+                )
+            },
+        );
+        let s = &self.stats;
+        let (queued, bytes) = self.session.as_ref().map_or((0, 0), |session| {
+            (
+                session.frames.len() + usize::from(self.next_frame.is_some()),
+                *session.frame_budget.used.lock().unwrap(),
+            )
+        });
+        let latency = self.audio.as_ref().map_or(0, |a| a.latency().as_millis());
+        format!(
+            "Video   {v}\nDecode  {}  {:.2} ms/frame\nDisplay {:.1} fps   skipped {}\nVideo vs clock  {:+.1} ms\nReady   {} ms   buffer {} frames / {:.1} MiB\nAudio   {a}   device {} ms",
+            info.backend.unwrap_or("—"),
+            s.decode_ms,
+            s.fps,
+            s.dropped,
+            s.offset_ms,
+            s.ready.as_millis(),
+            queued,
+            bytes as f64 / 1048576.,
+            latency
+        )
     }
 
     pub fn repaint_after(&self) -> Option<Duration> {
@@ -1180,6 +1397,35 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caption_index_preserves_overlapping_lines_and_gaps() {
+        let mut player = Player::new(|| {}, DecodeMode::Software);
+        let cues = vec![
+            Cue {
+                start: 0.,
+                end: 10.,
+                text: "long".into(),
+            },
+            Cue {
+                start: 2.,
+                end: 3.,
+                text: "short".into(),
+            },
+            Cue {
+                start: 20.,
+                end: 21.,
+                text: "last".into(),
+            },
+        ];
+        player.captions = Captions::Sidecar;
+        player.cue_ends.insert(player.captions, cue_index(&cues));
+        player.sidecar = Some(Sidecar::Text(cues));
+        assert_eq!(player.caption_at(2.).as_deref(), Some("long\nshort"));
+        assert_eq!(player.caption_at(4.).as_deref(), Some("long"));
+        assert_eq!(player.caption_at(10.), None);
+        assert_eq!(player.caption_at(20.).as_deref(), Some("last"));
+    }
 
     #[test]
     fn audio_reconnect_retries_are_delayed_and_bounded() {
@@ -1240,6 +1486,39 @@ mod tests {
             "Audio did not recover after {failures} simulated failures: {:?}",
             player.notice
         );
+    }
+
+    #[test]
+    #[ignore = "requires an isolated ALSA device"]
+    fn repeated_seeks_keep_one_device_and_replace_old_audio() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/av1-opus.mkv");
+        let mut player = Player::new(|| {}, DecodeMode::Software);
+        player.open(Arc::new(crate::source::LocalFile(path)), 0.);
+        let mut device = None;
+        for target in [0., 1.125, 2.25, 0.5, 1.75] {
+            if target > 0. {
+                player.seek(0.25);
+                player.seek(target);
+            }
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Some(frame) = player.tick() {
+                    assert!((frame.time - target).abs() < 0.04);
+                    let audio = player.audio.as_ref().unwrap();
+                    assert!(Arc::ptr_eq(
+                        device.get_or_insert_with(|| audio.failed.clone()),
+                        &audio.failed
+                    ));
+                    break;
+                }
+                assert!(
+                    player.error.is_none() && Instant::now() < deadline,
+                    "{:?}",
+                    player.error
+                );
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
     }
 
     #[test]

@@ -1,4 +1,9 @@
 mod fragmented;
+mod network;
+mod playback;
+pub use network::{background_io, is_network_file, kio_smb_path};
+pub(crate) use playback::CachedSource;
+pub use playback::PlaybackInput;
 mod mpeg1ps;
 
 use std::{
@@ -27,10 +32,18 @@ pub trait MediaSource: Send + Sync {
         Ok((demux, format))
     }
 
+    fn playback_input(&self, ctx: &RuntimeContext, _seek: bool) -> Result<PlaybackInput> {
+        let (demux, label) = self.open_described(ctx)?;
+        Ok(PlaybackInput::new(demux, label))
+    }
+
     fn sidecar(&self) -> Option<PathBuf> {
         None
     }
 
+    fn remote(&self) -> bool {
+        false
+    }
     fn byte_len(&self) -> Option<u64> {
         None
     }
@@ -76,6 +89,12 @@ impl LocalFile {
 }
 
 impl MediaSource for LocalFile {
+    fn remote(&self) -> bool {
+        is_network_file(&self.0)
+    }
+    fn playback_input(&self, ctx: &RuntimeContext, _seek: bool) -> Result<PlaybackInput> {
+        open_input(ctx, self)
+    }
     fn open_described(&self, ctx: &RuntimeContext) -> Result<(Box<dyn Demuxer>, String)> {
         open(ctx, self)
     }
@@ -94,7 +113,10 @@ impl MediaSource for LocalFile {
 
     fn reader(&self) -> Result<Box<dyn ReadSeek>> {
         let file = File::open(&self.0).with_context(|| format!("Opening {}", self.0.display()))?;
-        Ok(Box::new(BufReader::new(file)))
+        if self.remote() && file.metadata()?.is_file() {
+            return Ok(Box::new(network::Remote::new(file)?));
+        }
+        Ok(Box::new(BufReader::with_capacity(64 * 1024, file)))
     }
 
     fn sidecar(&self) -> Option<PathBuf> {
@@ -160,6 +182,10 @@ fn open(
     ctx: &RuntimeContext,
     source: &(impl MediaSource + ?Sized),
 ) -> Result<(Box<dyn Demuxer>, String)> {
+    Ok(open_input(ctx, source)?.into_parts())
+}
+
+fn open_input(ctx: &RuntimeContext, source: &(impl MediaSource + ?Sized)) -> Result<PlaybackInput> {
     let mut reader = source.reader()?;
     let mut header = [0; 5];
     let mpeg1 = reader.read_exact(&mut header).is_ok()
@@ -167,7 +193,10 @@ fn open(
         && header[4] & 0xf0 == 0x20;
     reader.seek(SeekFrom::Start(0))?;
     if mpeg1 {
-        return Ok((Box::new(mpeg1ps::open(reader)?), "mpeg1ps".into()));
+        return Ok(PlaybackInput::new(
+            Box::new(mpeg1ps::open(reader)?),
+            "mpeg1ps".into(),
+        ));
     }
     let format = ctx
         .containers
@@ -177,12 +206,11 @@ fn open(
             .containers
             .open_demuxer("mov", source.reader()?, &ctx.codecs)
     {
-        return Ok((mov, "mov".into()));
+        return Ok(PlaybackInput::new(mov, "mov".into()));
     }
     if matches!(format.as_str(), "matroska" | "webm") {
         let mkv = oxideav_mkv::demux::open_typed(reader, &ctx.codecs)?;
-        let label = mkv.ebml_header().doc_type.clone();
-        return Ok((Box::new(mkv), label));
+        return Ok(PlaybackInput::matroska(mkv));
     }
     if format == "mp4" || format == "mov" {
         let mp4 = oxideav_mp4::demux::open_typed(reader, &ctx.codecs)?;
@@ -196,11 +224,11 @@ fn open(
         if mp4.is_fragmented()
             && let Some(fragmented) = fragmented::Fragmented::open(&mp4, source.reader()?)?
         {
-            return Ok((Box::new(fragmented), label));
+            return Ok(PlaybackInput::new(Box::new(fragmented), label));
         }
-        return Ok((Box::new(mp4), label));
+        return Ok(PlaybackInput::new(Box::new(mp4), label));
     }
-    Ok((
+    Ok(PlaybackInput::new(
         ctx.containers.open_demuxer(&format, reader, &ctx.codecs)?,
         format,
     ))

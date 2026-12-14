@@ -1,7 +1,7 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -86,6 +86,8 @@ pub struct AudioOutput {
     queue: Receiver<AudioChunk>,
     pub failed: Arc<AtomicBool>,
     staged: StagedAudio,
+    replacement: StagedAudio,
+    latency_us: Arc<AtomicU64>,
 }
 
 type StagedAudio = Arc<Mutex<Option<(u64, Receiver<AudioChunk>)>>>;
@@ -93,6 +95,18 @@ type StagedAudio = Arc<Mutex<Option<(u64, Receiver<AudioChunk>)>>>;
 impl AudioOutput {
     pub fn queued(&self) -> usize {
         self.queue.len()
+    }
+
+    // A seek replaces the current timeline. A loop can independently stage
+    // its next feed before the first callback of the new timeline.
+    pub fn replace(&mut self, epoch: u64, queue: Receiver<AudioChunk>) {
+        self.clear_staged();
+        self.queue = queue.clone();
+        *self.replacement.lock().unwrap() = Some((epoch, queue));
+    }
+
+    pub fn latency(&self) -> Duration {
+        Duration::from_micros(self.latency_us.load(Ordering::Relaxed))
     }
 
     pub fn pause(&self) {
@@ -119,13 +133,21 @@ impl AudioOutput {
         }
         let failed = Arc::new(AtomicBool::new(false));
         let staged = StagedAudio::default();
+        let replacement = StagedAudio::default();
+        let latency_us = Arc::new(AtomicU64::new(20_000));
         let epoch = clock.lock().unwrap().epoch;
         let open = |config: &StreamConfig| -> Result<Stream> {
             let rx = rx.clone();
             let clock = clock.clone();
             let failed = failed.clone();
             let staged = staged.clone();
-            let input = AudioInput { epoch, rx, staged };
+            let input = AudioInput {
+                epoch,
+                rx,
+                staged,
+                replacement: replacement.clone(),
+                latency_us: latency_us.clone(),
+            };
             Ok(match format {
                 SampleFormat::F32 => build::<f32>(&device, config, input, clock, failed),
                 SampleFormat::F64 => build::<f64>(&device, config, input, clock, failed),
@@ -148,6 +170,8 @@ impl AudioOutput {
             failed,
             queue: rx,
             staged,
+            replacement,
+            latency_us,
         })
     }
 }
@@ -156,6 +180,8 @@ struct AudioInput {
     epoch: u64,
     rx: Receiver<AudioChunk>,
     staged: StagedAudio,
+    replacement: StagedAudio,
+    latency_us: Arc<AtomicU64>,
 }
 
 struct Feed {
@@ -189,15 +215,31 @@ fn build<T: SizedSample + FromSample<f32>>(
             };
             let state = *guard;
             drop(guard);
-            let Some(anchor) = state.start else {
-                return;
-            };
+            if feed.epoch != state.epoch
+                && let Ok(mut next) = input.replacement.try_lock()
+                && next.as_ref().is_some_and(|(id, _)| *id == state.epoch)
+                && let Some((epoch, queue)) = next.take()
+            {
+                previous = None;
+                feed = Feed {
+                    epoch,
+                    queue,
+                    pending: None,
+                };
+                voice = Voice::new(sample_rate as f32);
+            }
             let timestamp = info.timestamp();
             let latency = timestamp
                 .playback
                 .duration_since(&timestamp.callback)
                 .unwrap_or_default()
                 .min(Duration::from_millis(500));
+            input
+                .latency_us
+                .store(latency.as_micros() as u64, Ordering::Relaxed);
+            let Some(anchor) = state.start else {
+                return;
+            };
             let render_at = Instant::now() + latency;
             let offset = if render_at >= anchor {
                 render_at.duration_since(anchor).as_secs_f64()
